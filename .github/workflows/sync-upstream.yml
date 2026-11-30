@@ -1,0 +1,86 @@
+# Fork only: merge herdrdev/herdr-core master into this fork through a PR.
+# Merges, never resets or force-pushes, so fork commits are kept. Upstream is
+# only fetched anonymously; nothing is pushed or opened there.
+#
+# SYNC_TOKEN (optional): fine-grained PAT for this fork only, with Contents,
+# Pull requests and Workflows write. Without it, GITHUB_TOKEN can't push
+# upstream changes to .github/workflows, and its PRs don't trigger CI.
+name: sync-upstream
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: sync-upstream
+
+env:
+  UPSTREAM: https://github.com/herdrdev/herdr-core.git
+  BRANCH: sync/upstream
+
+jobs:
+  sync:
+    # Never run in the parent org, even if this file ever lands there.
+    if: github.repository_owner != 'herdrdev'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: master
+          fetch-depth: 0
+          # No stored credentials, so the upstream fetch is anonymous.
+          persist-credentials: false
+
+      - name: Merge upstream
+        id: merge
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "$UPSTREAM"
+          git remote set-url --push upstream DISABLED
+          git fetch --no-tags upstream master
+
+          if git merge-base --is-ancestor upstream/master origin/master; then
+            echo "master already contains upstream/master" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          # Reuse an existing sync branch so edits made on it are kept.
+          if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null; then
+            git fetch --no-tags origin "$BRANCH"
+            git switch -c "$BRANCH" "origin/$BRANCH"
+            merges="origin/master upstream/master"
+          else
+            git switch -c "$BRANCH"
+            merges="upstream/master"
+          fi
+
+          for ref in $merges; do
+            if ! git merge --no-ff --no-edit -m "merge: $ref into $BRANCH" "$ref"; then
+              {
+                echo "Merging $ref conflicts; resolve by hand:"
+                git diff --name-only --diff-filter=U | sed 's/^/- /'
+              } >> "$GITHUB_STEP_SUMMARY"
+              git merge --abort
+              exit 1
+            fi
+          done
+          echo "push=true" >> "$GITHUB_OUTPUT"
+
+      - name: Push and open PR in this fork
+        if: steps.merge.outputs.push == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
+        run: |
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/$BRANCH"
+          # --repo is required: in a fork, gh otherwise targets the parent.
+          if [ -z "$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --state open --json number --jq '.[].number')" ]; then
+            gh pr create --repo "$GITHUB_REPOSITORY" --base master --head "$BRANCH" \
+              --title "merge: upstream/master into master" \
+              --body "Automated merge of herdrdev/herdr-core master. Merge with a merge commit, not squash, so upstream history is kept."
+          fi
