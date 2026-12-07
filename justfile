@@ -1,6 +1,6 @@
 set windows-shell := ["powershell.exe", "-NoLogo", "-NoProfile", "-Command"]
 
-# Format, clippy here and for Windows, the whole suite: what CI runs on Linux.
+# Run lint checks and the full local test suite.
 check: lint test
 
 # Refresh or check the help reference and command examples (no core is started).
