@@ -797,7 +797,13 @@ pub fn rename_mirror(core: &Core, st: &mut State, id: &str, old: &str, new: &str
 fn mirror_events(core: &Core, m: &Machine, line: &Line, payload: &[u8]) -> bool {
     let lines: Vec<Vec<u8>> = {
         let mut mirror = lock(&line.mirror);
-        if m.is_network() && mirror.2.len().saturating_add(payload.len()) > MAX_MIRROR_LINE_BYTES {
+        let oversized = if m.is_network() {
+            mirror.2.len().saturating_add(payload.len()) > MAX_MIRROR_LINE_BYTES
+        } else {
+            let mut held = mirror.2.len();
+            payload.split_inclusive(|b| *b == b'\n').any(|l| std::mem::take(&mut held) + l.len() > wire::MAX_PAYLOAD)
+        };
+        if oversized {
             mirror.2.clear();
             return false;
         }

@@ -633,6 +633,40 @@ fn frames_on_a_local_channel_do_not_wait_for_the_state_lock_when_another_channel
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[test]
+fn ssh_event_lines_cannot_accumulate_past_the_frame_limit() {
+    let root = crate::test_tmp().join(format!("hc-event-limit-{}", crate::platform::random_hex()));
+    let paths = Paths {
+        socket: root.join("core.sock"),
+        holder_socket: root.join("holder.sock"),
+        state: root.clone(),
+        config: root.join("config.toml"),
+    };
+    paths.create_dirs().unwrap();
+    let core = Core::start(paths, crate::api::CoreInfo { id: "here".into(), name: "here".into() }).unwrap();
+    let machine: Machine = serde_json::from_value(json!({
+        "name": "away", "target": "away", "id": "away", "host": "away",
+        "version": "test", "session": null
+    }))
+    .unwrap();
+    let (frames, _rx) = mpsc::unbounded_channel();
+    let line = Line::new(frames, &json!({}));
+    let half = vec![b'x'; wire::MAX_PAYLOAD / 2];
+    assert!(mirror_events(&core, &machine, &line, &half));
+    let mut batch = half.clone();
+    batch[0] = b'\n';
+    assert!(mirror_events(&core, &machine, &line, &batch), "each line is limited, not the batch");
+    assert!(mirror_events(&core, &machine, &line, b"\n"));
+    for end in [b"x".as_slice(), b"\n"] {
+        assert!(mirror_events(&core, &machine, &line, &half));
+        assert!(mirror_events(&core, &machine, &line, &half), "a line of exactly the limit is allowed");
+        assert!(!mirror_events(&core, &machine, &line, end), "an oversized line must close the connection");
+        assert!(lock(&line.mirror).2.is_empty());
+    }
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[tokio::test]
 async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection() {
     let root = crate::test_tmp().join(format!("hc-sec-p1-{}", crate::platform::random_hex()));

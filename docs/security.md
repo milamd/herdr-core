@@ -56,7 +56,8 @@ Callbacks from a destination are limited to send, get, read, wait, and notes for
 terminals that delegated work there. The local request determines that access;
 a remote response cannot nominate another local parent. An explicit remote parent
 or `--no-parent` does not grant access to the local caller.
-Remote event lines are limited to 16 MiB, including their newline. A larger line
+Event lines from an SSH machine are limited to 16 MiB, including their newline;
+buffered event data from a network device is limited to 1 MiB. Going over the limit
 disconnects the remote connection; core then attempts to reconnect.
 Machine installation or update copies executable code there and restarts that session's core.
 Forgetting a machine removes the connection here, not its remote programs or state.
