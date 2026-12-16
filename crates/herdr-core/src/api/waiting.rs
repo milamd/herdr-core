@@ -105,7 +105,7 @@ pub(super) fn as_is(t: &Terminal, ended: bool) -> WaitResult {
         terminal: t.address.clone(),
         ended,
         reason: reason.into(),
-        status: t.status.as_ref().map(|s| s.state.clone()),
+        status: crate::status::state(t).map(String::from),
         turn: t.turn,
         exit_code: t.exit_code,
         signal: t.signal,
@@ -141,12 +141,12 @@ pub(super) async fn wait_children_everywhere(
 ) -> Result<WaitResult, RpcError> {
     let (parent, address) = children_of(core, p)?;
     let afar: Vec<crate::machines::Machine> = {
-        let home_id = core.home().map(|h| h.id());
+        let network_id = core.network().map(|n| n.id());
         let st = core.lock();
         let ids = parent.and_then(|id| st.reg.terminals.get(&id)).map(|t| t.afar.clone()).unwrap_or_default();
         st.machines
             .iter()
-            .filter(|m| crate::remote::grant_key(home_id, m).is_some_and(|k| ids.contains(&k)))
+            .filter(|m| crate::remote::grant_key(network_id, m).is_some_and(|k| ids.contains(&k)))
             .cloned()
             .collect()
     };

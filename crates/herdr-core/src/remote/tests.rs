@@ -63,7 +63,7 @@ async fn removing_or_replacing_a_machine_drops_its_status_poll() {
             stdout: tokio::io::BufReader::new(Box::new(child.stdout.take().unwrap())),
             stderr: Some(child.stderr.take().unwrap()),
             child: Some(child),
-            home: None,
+            network: None,
             hello: json!({}),
         };
         let owner = core.clone();
@@ -633,6 +633,40 @@ fn frames_on_a_local_channel_do_not_wait_for_the_state_lock_when_another_channel
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[test]
+fn ssh_event_lines_cannot_accumulate_past_the_frame_limit() {
+    let root = crate::test_tmp().join(format!("hc-event-limit-{}", crate::platform::random_hex()));
+    let paths = Paths {
+        socket: root.join("core.sock"),
+        holder_socket: root.join("holder.sock"),
+        state: root.clone(),
+        config: root.join("config.toml"),
+    };
+    paths.create_dirs().unwrap();
+    let core = Core::start(paths, crate::api::CoreInfo { id: "here".into(), name: "here".into() }).unwrap();
+    let machine: Machine = serde_json::from_value(json!({
+        "name": "away", "target": "away", "id": "away", "host": "away",
+        "version": "test", "session": null
+    }))
+    .unwrap();
+    let (frames, _rx) = mpsc::unbounded_channel();
+    let line = Line::new(frames, &json!({}));
+    let half = vec![b'x'; wire::MAX_PAYLOAD / 2];
+    assert!(mirror_events(&core, &machine, &line, &half));
+    let mut batch = half.clone();
+    batch[0] = b'\n';
+    assert!(mirror_events(&core, &machine, &line, &batch), "each line is limited, not the batch");
+    assert!(mirror_events(&core, &machine, &line, b"\n"));
+    for end in [b"x".as_slice(), b"\n"] {
+        assert!(mirror_events(&core, &machine, &line, &half));
+        assert!(mirror_events(&core, &machine, &line, &half), "a line of exactly the limit is allowed");
+        assert!(!mirror_events(&core, &machine, &line, end), "an oversized line must close the connection");
+        assert!(lock(&line.mirror).2.is_empty());
+    }
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[tokio::test]
 async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection() {
     let root = crate::test_tmp().join(format!("hc-sec-p1-{}", crate::platform::random_hex()));
@@ -644,15 +678,15 @@ async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection()
     };
     paths.create_dirs().unwrap();
     let core = Core::start(paths, crate::api::CoreInfo { id: "here".into(), name: "here".into() }).unwrap();
-    let home_id = iroh::SecretKey::generate().public();
+    let network_id = [0x42u8; 32];
     let key1 = iroh::SecretKey::generate().public();
     let key2 = iroh::SecretKey::generate().public();
     let sandbox: Machine = serde_json::from_value(json!({
-        "name": "sandbox", "target": format!("home:{key1}"), "id": "sb-core", "host": "home", "version": "test"
+        "name": "sandbox", "target": format!("net:{key1}"), "id": "sb-core", "host": "net", "version": "test"
     }))
     .unwrap();
     let impostor: Machine = serde_json::from_value(json!({
-        "name": "sandbox2", "target": format!("home:{key2}"), "id": "sb-core", "host": "home", "version": "test"
+        "name": "sandbox2", "target": format!("net:{key2}"), "id": "sb-core", "host": "net", "version": "test"
     }))
     .unwrap();
     core.lock().machines.push(sandbox.clone());
@@ -662,11 +696,12 @@ async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection()
         .reg
         .create(crate::terminals::NewTerminal { argv: vec!["sh".into()], ..Default::default() }, 0)
         .unwrap();
-    let grant1 = grant_key(Some(home_id), &sandbox).unwrap();
-    let grant2 = grant_key(Some(home_id), &impostor).unwrap();
-    assert_ne!(grant1, grant2, "Home grant keys must bind to member key, not bare core id");
+    let grant1 = grant_key(Some(network_id), &sandbox).unwrap();
+    let grant2 = grant_key(Some(network_id), &impostor).unwrap();
+    assert!(grant1.starts_with("net:"), "network grant keys must start with net:");
+    assert_ne!(grant1, grant2, "network grant keys must bind to member key, not bare core id");
     assert_ne!(grant1, sandbox.id);
-    // Insert grant1 (plus a legacy bare core-id grant that must not authorize a Home line).
+    // Insert grant1 (plus a legacy bare core-id grant that must not authorize a network line).
     {
         let mut st = core.lock();
         let t = st.reg.terminals.get_mut(&parent_id).unwrap();
@@ -891,12 +926,10 @@ async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection()
     assert!(!mirror_events(&core, &sandbox, &line, &huge), "oversized newline-free mirror buffer must close line");
 
     let ssh_conn = Arc::new(Conn::default());
-    let mut home_conn_inner = Conn::default();
-    home_conn_inner.home = true;
-    let home_conn = Arc::new(home_conn_inner);
+    let net_conn = Arc::new(Conn::for_network());
     let peer_hello = json!({"core": {"id": "ssh-peer-1", "name": "box"}, "calls_you": "here"});
     assert!(peer_joined(&core, &ssh_conn, &peer_hello));
-    assert!(!peer_joined(&core, &home_conn, &peer_hello), "Home peer must not hijack an SSH peer route");
+    assert!(!peer_joined(&core, &net_conn, &peer_hello), "network peer must not hijack an SSH peer route");
     // Disconnect the SSH peer with an empty outbox, but keep a live child whose parent is `box/t1`.
     let child_id = {
         let mut st = core.lock();
@@ -912,14 +945,14 @@ async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection()
             .unwrap()
     };
     peer_left(&core, &ssh_conn);
-    assert!(!peer_joined(&core, &home_conn, &peer_hello), "offline SSH peer with live children stays reserved");
-    assert!(!core.lock().peers["ssh-peer-1"].home);
-    // Once the child finishes (and has no un-noted news), Home migration is allowed.
+    assert!(!peer_joined(&core, &net_conn, &peer_hello), "offline SSH peer with live children stays reserved");
+    assert!(!core.lock().peers["ssh-peer-1"].network);
+    // Once the child finishes (and has no un-noted news), network migration is allowed.
     {
         let mut st = core.lock();
         st.reg.finish(child_id, Some(0), None, "exited", 2);
     }
-    assert!(peer_joined(&core, &home_conn, &peer_hello), "SSH peer with no line, outbox, or live children can migrate");
+    assert!(peer_joined(&core, &net_conn, &peer_hello), "SSH peer with no line, outbox, or live children can migrate");
 
     drop(core);
     let _ = std::fs::remove_dir_all(root);
@@ -942,7 +975,7 @@ async fn tell_peer_frames_each_child_note_separately() {
         let mut st = core.lock();
         st.peers.insert(
             "peer-1".into(),
-            Peer { name: "desk".into(), calls_me: "box".into(), outbox: Vec::new(), home: true },
+            Peer { name: "desk".into(), calls_me: "box".into(), outbox: Vec::new(), network: true },
         );
         st.peer_lines.insert("peer-1".into(), (1, pline));
         route::tell_peer(&core, &mut st, "desk/t1", &["<hc>note-1</hc>".into(), "<hc>note-2</hc>".into()]);
