@@ -23,7 +23,7 @@ fn parent_id(t: &Terminal) -> Option<u32> {
 }
 
 fn says(t: &Terminal, word: &str) -> bool {
-    t.is_live() && t.status.as_ref().is_some_and(|s| s.state == word)
+    t.is_live() && crate::status::state(t) == Some(word)
 }
 
 fn blocked(t: &Terminal) -> bool {
@@ -66,7 +66,7 @@ pub struct AfarNote {
     pub seq: u64,
     pub text: String,
     pub grant: String,
-    pub(crate) peer: Option<crate::home::Peer>,
+    pub(crate) peer: Option<crate::network::Peer>,
 }
 
 /// `t7 reviewer`: address, then name or template.
@@ -113,7 +113,7 @@ fn fit_tail_lines(lines: &[String], budget: usize) -> Vec<&str> {
 /// its parent calls it (`rohan/t7` from another machine). `last`: the last
 /// lines of a plain program that ended, shown before where to read more.
 fn note(t: &Terminal, address: &str, last: &[String], max_bytes: Option<usize>) -> String {
-    let status = t.status.as_ref();
+    let status = crate::status::active(t);
     let (what, look) = if blocked(t) {
         let kind = status.and_then(|s| s.kind.as_deref()).unwrap_or("waiting");
         (format!("is blocked ({kind})"), "See")
@@ -240,7 +240,7 @@ impl Core {
                 }
                 Job::NotesAfar(parent) => {
                     let mut st = self.lock();
-                    let Some((called, home)) = crate::remote::called_there(&st, &parent) else { continue };
+                    let Some((called, network)) = crate::remote::called_there(&st, &parent) else { continue };
                     let kids = self.unseen(&st, &parent);
                     if kids.is_empty() {
                         continue;
@@ -252,7 +252,7 @@ impl Core {
                                 &st,
                                 *id,
                                 &format!("{called}/{}", crate::terminals::address(*id)),
-                                home.then_some(crate::remote::MAX_AFAR_NOTE_BYTES),
+                                network.then_some(crate::remote::MAX_AFAR_NOTE_BYTES),
                             )
                         })
                         .collect();
@@ -331,7 +331,8 @@ impl Core {
                 let mut stale_seqs = Vec::new();
                 if let Some(notes) = st.afar_notes.get(&parent) {
                     for note in notes {
-                        if !t.afar.contains(&note.grant) || note.peer.as_ref().is_some_and(crate::home::Peer::is_ended)
+                        if !t.afar.contains(&note.grant)
+                            || note.peer.as_ref().is_some_and(crate::network::Peer::is_ended)
                         {
                             stale_seqs.push(note.seq);
                             continue;
@@ -362,7 +363,7 @@ impl Core {
                     if let Some(queue) = st.afar_notes.get_mut(&parent) {
                         match afar {
                             Some(afar) => queue.retain(|n| {
-                                afar.contains(&n.grant) && !n.peer.as_ref().is_some_and(crate::home::Peer::is_ended)
+                                afar.contains(&n.grant) && !n.peer.as_ref().is_some_and(crate::network::Peer::is_ended)
                             }),
                             None => queue.clear(),
                         }

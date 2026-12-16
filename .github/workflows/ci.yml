@@ -98,7 +98,7 @@ jobs:
             [ "$name" = stitch ] || only+=(--test "$name")
           done
           # Limit parallelism so terminal tests keep their timing.
-          cargo test --locked --no-fail-fast --target aarch64-apple-darwin "${only[@]}" --lib --bins -- --test-threads 2
+          cargo test --locked --no-fail-fast --target aarch64-apple-darwin "${only[@]}" --lib --bins --test network -- --test-threads 2
 
   # Keep the required check name stable.
   ci-ok:
