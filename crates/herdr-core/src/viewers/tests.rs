@@ -26,7 +26,7 @@ fn resize_drags_serialize_nothing_without_observers_and_only_latest_when_stalled
                 0,
             )
             .unwrap();
-        st.screens.insert(id, ghostty_vt::Terminal::new(80, 24, 1 << 20));
+        core.insert_vt(id, ghostty_vt::Terminal::new(80, 24, 1 << 20));
         id
     };
     let leader = Arc::new(Conn::default());
@@ -78,7 +78,7 @@ fn resize_drags_serialize_nothing_without_observers_and_only_latest_when_stalled
     assert_eq!(PAINTS.get(), 1, "unchanged grid is not repainted twice");
     // Exit before the writer next wakes must still deliver the final screen.
     core.viewer_resize(&leader, channel, 200, 24);
-    core.record_finish(&mut core.lock(), id, proto::Exit { code: Some(0), signal: None }, "exited");
+    core.finish(id, proto::Exit { code: Some(0), signal: None });
     observer.with(|out| {
         let size = out.next_frame().expect("final resize");
         assert_eq!(size[4], wire::RESIZE);
@@ -118,6 +118,33 @@ fn a_writer_with_no_repaint_waiting_does_not_wait_for_the_state_lock() {
     drop(parsing);
     writer.join().unwrap();
     assert_eq!(waited, Ok(()));
+    drop(core);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn holding_a_terminal_vt_lock_does_not_block_core_state() {
+    let root = crate::test_tmp().join(format!("hc-vt-lock-{}", crate::platform::random_hex()));
+    let paths = crate::paths::Paths {
+        socket: root.join("core.sock"),
+        holder_socket: root.join("holder.sock"),
+        state: root.clone(),
+        config: root.join("config.toml"),
+    };
+    paths.create_dirs().unwrap();
+    let core = Core::start(paths, crate::api::CoreInfo { id: "test".into(), name: "test".into() }).unwrap();
+    core.insert_vt(1, ghostty_vt::Terminal::new(80, 24, 1 << 20));
+    let vt_arc = core.vt(1).unwrap();
+    let _vt = vt_arc.lock();
+    let (done, rx) = std::sync::mpsc::channel();
+    let c = core.clone();
+    let worker = std::thread::spawn(move || {
+        let _st = c.lock();
+        done.send(()).unwrap();
+    });
+    assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(2)), Ok(()));
+    drop(_vt);
+    worker.join().unwrap();
     drop(core);
     let _ = std::fs::remove_dir_all(root);
 }

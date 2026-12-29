@@ -5,6 +5,12 @@ use crate::terminals::{KEEP_RETRY_MS, Terminal};
 use std::io::{self, Write};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+fn kept_retry_delay(after_ms: impl Iterator<Item = u64>, now: u64) -> Option<Duration> {
+    let soonest = after_ms.min()?;
+    Some(if soonest > now { Duration::from_millis(soonest - now) } else { Duration::from_secs(1) })
+}
 
 impl Terminal {
     pub(crate) fn schedule_restart(&mut self, now: u64) {
@@ -31,7 +37,12 @@ const RESTORED: &[u8] = b"\x1b[0m\r\n\x1b[2m-- the program above ended; this is 
 const RESUMING: &[u8] = b"\x1b[0m\r\n\x1b[2m-- the program above ended; starting it again --\x1b[0m\r\n";
 
 impl Core {
-    pub(crate) fn spawn_failed(&self, st: &mut crate::runtime::State, id: u32) {
+    pub(crate) fn spawn_failed(
+        &self,
+        st: &mut crate::runtime::State,
+        vt: Option<&mut crate::runtime::TerminalVt>,
+        id: u32,
+    ) {
         let t = st.reg.terminals.get_mut(&id).expect("failed spawn");
         if let Some(resume) = t.resume.take() {
             crate::resume::remove_launch(&self.paths.state, resume.launch.as_deref());
@@ -40,7 +51,7 @@ impl Core {
         t.pid = None;
         if st.killing.contains(&id) || !t.keep || t.reason.as_deref().is_none_or(|r| r == "spawn_pending") {
             let reason = t.reason.clone().filter(|r| r != "spawn_pending").unwrap_or_else(|| "holder_lost".into());
-            self.record_finish(st, id, proto::Exit { code: None, signal: None }, &reason);
+            self.record_finish(st, vt, id, proto::Exit { code: None, signal: None }, &reason);
         } else {
             t.schedule_restart(now_ms());
         }
@@ -48,12 +59,24 @@ impl Core {
         self.changed.notify_waiters();
     }
 
+    pub(crate) fn next_kept_delay(&self) -> Option<Duration> {
+        let st = self.lock();
+        kept_retry_delay(
+            st.reg
+                .terminals
+                .values()
+                .filter(|t| t.is_live() && t.keep && t.holder.is_none())
+                .map(|t| t.restart_after_ms),
+            now_ms(),
+        )
+    }
+
     pub(crate) async fn recover_kept(self: Arc<Self>, startup: bool) {
         let pending = self.lock().reg.terminals.values().any(|t| t.is_live() && t.keep && t.holder.is_none());
         if !pending || crate::platform::host_shutdown_in_progress() {
             return;
         }
-        if self.sweeps.load(Ordering::SeqCst) != 0 || self.lock().stopping || self.restart.load(Ordering::SeqCst) {
+        if self.sweeps.load(Ordering::Acquire) != 0 || self.lock().stopping || self.restart.load(Ordering::Acquire) {
             return;
         }
         if let Err(e) = self.ensure_holder().await {
@@ -70,25 +93,42 @@ impl Core {
             }
         };
         let base_env = crate::platform::program_env().await;
-        let mut st = self.lock();
-        if st.stopping
-            || self.restart.load(Ordering::SeqCst)
-            || self.sweeps.load(Ordering::SeqCst) != 0
-            || crate::platform::host_shutdown_in_progress()
-        {
-            return;
-        }
-        let ids: Vec<u32> = st
-            .reg
-            .terminals
-            .values()
-            .filter(|t| t.is_live() && t.keep && t.holder.is_none() && (startup || t.restart_after_ms <= now_ms()))
-            .map(|t| t.id())
-            .collect();
+        let ids: Vec<u32> = {
+            let st = self.lock();
+            if st.stopping
+                || self.restart.load(Ordering::Acquire)
+                || self.sweeps.load(Ordering::Acquire) != 0
+                || crate::platform::host_shutdown_in_progress()
+            {
+                return;
+            }
+            st.reg
+                .terminals
+                .values()
+                .filter(|t| t.is_live() && t.keep && t.holder.is_none() && (startup || t.restart_after_ms <= now_ms()))
+                .map(|t| t.id())
+                .collect()
+        };
         for id in ids {
+            let vt_arc = self.vt(id);
+            let mut existing_vt = vt_arc.as_ref().map(|v| v.lock());
+            let mut st = self.lock();
+            if st.stopping
+                || self.restart.load(Ordering::Acquire)
+                || self.sweeps.load(Ordering::Acquire) != 0
+                || crate::platform::host_shutdown_in_progress()
+            {
+                return;
+            }
             let Some(holder) = st.current() else { break };
             let instance = holder.instance.clone();
-            let t = st.reg.terminals.get_mut(&id).expect("pending");
+            let Some(t) =
+                st.reg.terminals.get_mut(&id).filter(|t| {
+                    t.is_live() && t.keep && t.holder.is_none() && (startup || t.restart_after_ms <= now_ms())
+                })
+            else {
+                continue;
+            };
             let env = crate::api::child_env(base_env.clone(), t.restart_env.clone());
             t.identity = crate::api::terminal_identity(&env);
             let cwd = t
@@ -140,7 +180,10 @@ impl Core {
                 let _ = std::fs::remove_file(self.snapshot_path(id));
             }
             // A retry after a failed spawn keeps the screen the first try built.
-            let mut screen = st.screens.remove(&id).filter(|_| restore_screen).unwrap_or_else(|| {
+            if restore_screen && let Some(vt) = existing_vt.as_deref_mut() {
+                vt.screen.set_xtversion(&identity);
+                vt.relay = crate::relay::Relay::default();
+            } else {
                 let mut screen = ghostty_vt::Terminal::new(spawn.cols, spawn.rows, self.history_bytes());
                 if restore_screen && let Some(old) = self.take_saved_screen(id) {
                     screen.write(&old.replay());
@@ -151,10 +194,9 @@ impl Core {
                         screen.write(b"\x1b[H");
                     }
                 }
-                screen
-            });
-            screen.set_xtversion(&identity);
-            st.screens.insert(id, screen);
+                screen.set_xtversion(&identity);
+                self.insert_vt(id, screen);
+            }
             if !resuming {
                 st.afar_notes.remove(&id);
             }
@@ -191,5 +233,14 @@ mod tests {
         t.schedule_restart(100_000);
         assert_eq!(t.restart_delay_ms, 3000);
         assert!(t.is_live());
+    }
+
+    #[test]
+    fn kept_retry_delay_parks_when_empty_and_waits_for_soonest() {
+        use super::{Duration, kept_retry_delay};
+        assert_eq!(kept_retry_delay(std::iter::empty(), 1000), None);
+        assert_eq!(kept_retry_delay([2500, 1800, 3000].into_iter(), 1000), Some(Duration::from_millis(800)));
+        assert_eq!(kept_retry_delay([1000, 2500].into_iter(), 1000), Some(Duration::from_secs(1)));
+        assert_eq!(kept_retry_delay([500].into_iter(), 1000), Some(Duration::from_secs(1)));
     }
 }

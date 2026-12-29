@@ -1,6 +1,12 @@
 use super::*;
 use std::io::{BufRead, BufReader};
 
+pub(super) struct Adopted {
+    pub ids: Vec<u32>,
+    pub exited: Vec<(u32, Exit)>,
+    pub nudge: Vec<(u32, u16, u16)>,
+}
+
 impl Core {
     /// A holder of our build for new terminals, started if there is none.
     pub async fn ensure_holder(self: &Arc<Self>) -> io::Result<()> {
@@ -10,7 +16,7 @@ impl Core {
 
     fn start_holder(self: &Arc<Self>) -> io::Result<()> {
         let _starting = self.holder_start.lock().unwrap_or_else(|p| p.into_inner());
-        if self.lock().stopping || self.restart.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.lock().stopping || self.restart.load(std::sync::atomic::Ordering::Acquire) {
             return Err(io::Error::other("the core is stopping or restarting"));
         }
         if self.lock().current().is_some() {
@@ -70,25 +76,32 @@ impl Core {
                 }
             }
         }
-        let mut st = self.lock();
-        // Kept records already waiting for a shell retain why they stopped.
-        // A normal stop must not turn into crash cleanup on the next start.
-        // A replacement still claimed by a holder (holder set, no pid yet) is
-        // not waiting: if that holder is gone, it was lost like any other.
-        let lost: Vec<u32> = st
-            .reg
-            .terminals
-            .values()
-            .filter(|t| t.is_live() && !(t.program_lost() && t.holder.is_none()) && !adopted.contains(&t.id()))
-            .map(|t| t.id())
-            .collect();
-        holder_log::startup(&st.reg, &lost);
-        let State { reg, holders, disconnected, .. } = &mut *st;
-        reg.holder_pids
-            .retain(|id, _| disconnected.contains_key(id) || holders.iter().any(|link| &link.instance == id));
+        let lost: Vec<u32> = {
+            let mut st = self.lock();
+            // Kept records already waiting for a shell retain why they stopped.
+            // A normal stop must not turn into crash cleanup on the next start.
+            // A replacement still claimed by a holder (holder set, no pid yet) is
+            // not waiting: if that holder is gone, it was lost like any other.
+            let lost: Vec<u32> = st
+                .reg
+                .terminals
+                .values()
+                .filter(|t| t.is_live() && !(t.program_lost() && t.holder.is_none()) && !adopted.contains(&t.id()))
+                .map(|t| t.id())
+                .collect();
+            holder_log::startup(&st.reg, &lost);
+            let State { reg, holders, disconnected, .. } = &mut *st;
+            reg.holder_pids
+                .retain(|id, _| disconnected.contains_key(id) || holders.iter().any(|link| &link.instance == id));
+            lost
+        };
         for id in lost {
-            self.record_finish(&mut st, id, Exit { code: None, signal: None }, "stopped_by_restart");
+            let vt_arc = self.vt(id);
+            let mut vt = vt_arc.as_ref().map(|v| v.lock());
+            let mut st = self.lock();
+            self.record_finish(&mut st, vt.as_deref_mut(), id, Exit { code: None, signal: None }, "stopped_by_restart");
         }
+        let mut st = self.lock();
         // Whatever lost holders left running, even if a crash cut an earlier
         // cleanup short: sweeping again is harmless.
         let leftovers = st
@@ -178,7 +191,7 @@ impl Core {
             // Another build/login or already draining: retain its programs, take no new work.
             link.send(&proto::frame(proto::DRAIN, 0, &[]));
         }
-        let (adopted, nudge) = {
+        let adopted = {
             let mut st = self.lock();
             st.disconnected.remove(&welcome.instance);
             st.reg.holder_pids.insert(welcome.instance.clone(), welcome.pid);
@@ -187,28 +200,27 @@ impl Core {
             self.save(&st);
             adopted
         };
-        for &id in &adopted {
+        for (id, exit) in adopted.exited {
+            self.finish(id, exit);
+        }
+        for &id in &adopted.ids {
             self.reconcile_resume(id);
         }
         let core = self.clone();
         let (instance, path) = (welcome.instance, path.to_path_buf());
         std::thread::spawn(move || core.read_holder(reader, instance, path));
-        if !nudge.is_empty() {
+        if !adopted.nudge.is_empty() {
             let core = self.clone();
+            let nudge = adopted.nudge;
             std::thread::spawn(move || core.nudge(nudge));
         }
-        Ok(Some(adopted))
+        Ok(Some(adopted.ids))
     }
 
     /// Matches saved records with what one holder runs. Returns the adopted ids,
     /// and the terminals whose screens were rebuilt from the tail and need
     /// their program to redraw.
-    pub(super) fn adopt(
-        &self,
-        st: &mut State,
-        welcome: &proto::Welcome,
-        mut tails: HashMap<u32, Vec<u8>>,
-    ) -> (Vec<u32>, Vec<(u32, u16, u16)>) {
+    pub(super) fn adopt(&self, st: &mut State, welcome: &proto::Welcome, mut tails: HashMap<u32, Vec<u8>>) -> Adopted {
         let instance = welcome.instance.as_str();
         let handover = welcome.previous == "handover";
         // Records from before holders were tracked per terminal name one holder for all.
@@ -273,8 +285,7 @@ impl Core {
             let rec = st.reg.terminals.get_mut(&id).expect("live id");
             rec.title = screen.title();
             rec.win32_input = relay.win32_input;
-            st.screens.insert(id, screen);
-            st.relays.remove(&id); // half a sequence from the old link must not prefix the new
+            self.insert_vt(id, screen);
             rec.pid = Some(h.pid);
             rec.cols = h.cols;
             rec.rows = h.rows;
@@ -309,7 +320,7 @@ impl Core {
                 self.status_changed(st, id, crate::status::Change { status, root_report, ..Default::default() });
             }
             if spawning {
-                self.spawn_result(st, instance, id, Ok(h.pid));
+                self.spawn_result(st, None, instance, id, Ok(h.pid));
             }
             match h.exit {
                 Some(exit) => exited.push((id, exit)),
@@ -317,10 +328,7 @@ impl Core {
                 None => {}
             }
         }
-        for (id, exit) in exited {
-            self.finish(st, id, exit);
-        }
-        (adopted, nudge)
+        Adopted { ids: adopted, exited, nudge }
     }
 
     /// Resize down and back so full-screen programs repaint.
@@ -349,7 +357,7 @@ impl Core {
         let _ = reader.get_ref().shutdown(std::net::Shutdown::Both);
         // Only our reading failed (a panic, a bad frame): a holder still there takes us
         // back. Not while stopping: the goodbye holds `holder_start` until this link ends.
-        let stopping = || self.lock().stopping || self.restart.load(std::sync::atomic::Ordering::SeqCst);
+        let stopping = || self.lock().stopping || self.restart.load(std::sync::atomic::Ordering::Acquire);
         let mut relink = !matches!(ended, Ok(Ok(false))) && !stopping();
         let _starting = relink.then(|| self.holder_start.lock().unwrap_or_else(|p| p.into_inner()));
         relink &= !stopping(); // a stop that began meanwhile
@@ -389,15 +397,19 @@ impl Core {
         st.reg.holder_pids.remove(&instance);
         // Its programs may have outlived it (closing the PTY is only a hangup).
         self.sweep_in_background(theirs.iter().filter_map(|id| st.reg.terminals[id].scope.clone()).collect());
-        for id in theirs {
-            self.record_finish(&mut st, id, Exit { code: None, signal: None }, "holder_lost");
-        }
         if current {
             for (_, tx) in st.pending.drain() {
                 let _ = tx.send(Err("the holder exited".into()));
             }
         }
-        self.save(&st);
+        drop(st);
+        for id in theirs {
+            let vt_arc = self.vt(id);
+            let mut vt = vt_arc.as_ref().map(|v| v.lock());
+            let mut st = self.lock();
+            self.record_finish(&mut st, vt.as_deref_mut(), id, Exit { code: None, signal: None }, "holder_lost");
+        }
+        self.save(&self.lock());
         self.changed.notify_waiters();
     }
 
@@ -451,29 +463,35 @@ impl Core {
     /// Handles the holder's frames until it says goodbye (true) or the link ends (false).
     fn holder_frames(self: &Arc<Self>, reader: &mut BufReader<UnixStream>, instance: &str) -> io::Result<bool> {
         while let Some((kind, id, payload)) = proto::read(reader)? {
-            let mut st = self.lock();
             match kind {
-                proto::OUTPUT => self.output(&mut st, id, &payload),
-                proto::SPAWNED | proto::SPAWN_FAILED => {
-                    let result = if kind == proto::SPAWNED {
-                        proto::parse::<proto::Spawned>(&payload).map(|s| s.pid).map_err(|e| e.to_string())
-                    } else {
-                        Err(proto::parse::<proto::SpawnFailed>(&payload).map_or_else(|e| e.to_string(), |f| f.error))
-                    };
-                    self.spawn_result(&mut st, instance, id, result);
+                proto::OUTPUT => self.output(id, &payload),
+                proto::SPAWNED => {
+                    let result = proto::parse::<proto::Spawned>(&payload).map(|s| s.pid).map_err(|e| e.to_string());
+                    let mut st = self.lock();
+                    self.spawn_result(&mut st, None, instance, id, result);
+                }
+                proto::SPAWN_FAILED => {
+                    let result =
+                        Err(proto::parse::<proto::SpawnFailed>(&payload).map_or_else(|e| e.to_string(), |f| f.error));
+                    let vt_arc = self.vt(id);
+                    let mut vt = vt_arc.as_ref().map(|v| v.lock());
+                    let mut st = self.lock();
+                    self.spawn_result(&mut st, vt.as_deref_mut(), instance, id, result);
                 }
                 proto::EXITED => {
                     if let Ok(exit) = proto::parse::<Exit>(&payload) {
-                        self.finish(&mut st, id, exit);
+                        self.finish(id, exit);
                     }
                 }
                 proto::FOREGROUND_IS => {
+                    let mut st = self.lock();
                     let pgid = proto::parse::<proto::Foreground>(&payload).map_or(-1, |f| f.pgid);
                     for tx in st.foreground.remove(&id).unwrap_or_default() {
                         let _ = tx.send(pgid);
                     }
                 }
                 proto::BYE => {
+                    let mut st = self.lock();
                     // It said goodbye: it takes no more work from us.
                     if let Some(at) = st.holders.iter().position(|l| l.instance == instance) {
                         let _ = st.holders.remove(at).bye.send(());
@@ -486,7 +504,14 @@ impl Core {
         Ok(false)
     }
 
-    fn spawn_result(&self, st: &mut State, instance: &str, id: u32, result: Result<u32, String>) {
+    fn spawn_result(
+        &self,
+        st: &mut State,
+        vt: Option<&mut TerminalVt>,
+        instance: &str,
+        id: u32,
+        result: Result<u32, String>,
+    ) {
         // Recorded here, on the thread that also handles exits, so `created`
         // always comes before `finished`.
         let waiting = st.pending.get(&id).is_some_and(|tx| !tx.is_closed());
@@ -516,7 +541,7 @@ impl Core {
                 Err("removed while starting".into())
             }
             (Err(e), Some(t)) if t.is_live() && (t.reason.is_some() || !waiting) => {
-                self.spawn_failed(st, id);
+                self.spawn_failed(st, vt, id);
                 Err(e)
             }
             (Err(e), _) => Err(e),

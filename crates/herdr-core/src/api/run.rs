@@ -53,7 +53,7 @@ pub(super) async fn terminal_run(core: Ctx<'_>, mut p: RunParams) -> Result<RunR
                 biased;
                 () = crate::server::request_cancelled() => Err(crate::server::cancelled()),
                 r = watch(core, caller.clone(), id, spec) => {
-                    let full_screen = core.lock().screens.get(&id).is_some_and(|s| s.alt_screen());
+                    let full_screen = core.vt(id).is_some_and(|v| v.lock().screen.alt_screen());
                     let read = ReadParams {
                         terminal: crate::terminals::address(id),
                         caller: None,
@@ -186,7 +186,7 @@ async fn start<'a>(
         if let Some(display) = &p.display {
             display.apply(&mut screen);
         }
-        st.screens.insert(id, screen);
+        core.insert_vt(id, screen);
         let resume = crate::resume::Resume::new(&core.paths.state);
         let (env, scope) = terminal_env(core, id, &cwd, env, resume.as_ref());
         let terminal = st.reg.terminals.get_mut(&id).expect("just created");
@@ -224,7 +224,7 @@ async fn start<'a>(
                     core.save(&st);
                 }
             } else {
-                st.screens.remove(&id);
+                core.remove_vt(id);
                 core.remove(&mut st, id);
             }
             let error = match other {

@@ -60,6 +60,21 @@ fn executable_has_bound_core_identity_and_usage_descriptions() {
 }
 
 #[test]
+fn executable_deployment_target_matches_ghostty_vt() {
+    let output = Command::new("/usr/bin/otool").args(["-l", BIN]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    let minos = text
+        .lines()
+        .skip_while(|line| !line.contains("LC_BUILD_VERSION"))
+        .take(8)
+        .find_map(|line| line.trim().strip_prefix("minos "))
+        .expect("LC_BUILD_VERSION minos");
+    let major: u32 = minos.split('.').next().unwrap().parse().unwrap();
+    assert!(major >= 13, "expected minos >= 13.0 to match libghostty-vt, got {minos}");
+}
+
+#[test]
 fn launchd_core_and_program_survive_the_launcher_and_leave_no_job() {
     if !gui() {
         return;

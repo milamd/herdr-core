@@ -13,7 +13,7 @@ use ghostty_vt::Terminal as Screen;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{Notify, oneshot};
 
@@ -21,6 +21,26 @@ mod holder_log;
 mod holders;
 mod persistence;
 use persistence::RegistryWriter;
+
+pub struct TerminalVt {
+    pub screen: Screen,
+    pub relay: Relay,
+}
+
+/// Per-terminal lock for VT parsing and relay state.
+/// Strict global lock order: `network.view` -> `VtLock` -> `Core::state` -> `Core::vts` -> `Conn::outbox`.
+pub struct VtLock(Mutex<TerminalVt>);
+
+impl VtLock {
+    pub fn new(screen: Screen) -> Self {
+        Self(Mutex::new(TerminalVt { screen, relay: Relay::default() }))
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, TerminalVt> {
+        debug_assert!(!holding_state_lock(), "lock order violation: TerminalVt must be acquired before Core::state");
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
 
 pub struct Core {
     pub info: CoreInfo,
@@ -34,8 +54,10 @@ pub struct Core {
     pub restart: std::sync::atomic::AtomicBool,
     pub paths: Paths,
     pub state: Mutex<State>,
+    /// Leaf map of per-terminal VT state (never acquire another lock while held).
+    pub(crate) vts: RwLock<HashMap<u32, Arc<VtLock>>>,
     /// Woken on every lifecycle change; waiters re-check what they need.
-    pub changed: Notify,
+    pub changed: Arc<Notify>,
     /// Work for the runtime that the holder thread can't do itself.
     pub jobs: tokio::sync::mpsc::UnboundedSender<crate::notes::Job>,
     pub jobs_rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<crate::notes::Job>>>,
@@ -54,8 +76,6 @@ pub struct Core {
 pub struct State {
     pub reg: Registry,
     pub docs: std::collections::BTreeMap<String, crate::api::DocGetResult>,
-    pub screens: HashMap<u32, Screen>,
-    pub relays: HashMap<u32, Relay>,
     /// One deadline per terminal; image streams replace it instead of spawning timers.
     pub image_deadlines: HashMap<u32, (u64, tokio::time::Instant)>,
     pub viewers: HashMap<u32, Vec<Viewer>>,
@@ -252,7 +272,8 @@ impl Core {
             registry_writer: RegistryWriter::new(paths.state.join("terminals.json"))?,
             paths,
             state: Mutex::new(State { reg, docs, machines, peers, ..Default::default() }),
-            changed: Notify::new(),
+            vts: Default::default(),
+            changed: Arc::new(Notify::new()),
             jobs,
             jobs_rx: Mutex::new(Some(jobs_rx)),
             sweeps: Default::default(),
@@ -275,7 +296,23 @@ impl Core {
         self.settings().history_bytes()
     }
 
-    /// Global lock order: `network.view` MUST always be acquired before `core.state`.
+    pub(crate) fn vt(&self, id: u32) -> Option<Arc<VtLock>> {
+        self.vts.read().unwrap_or_else(|p| p.into_inner()).get(&id).cloned()
+    }
+
+    pub(crate) fn insert_vt(&self, id: u32, screen: Screen) {
+        self.vts.write().unwrap_or_else(|p| p.into_inner()).insert(id, Arc::new(VtLock::new(screen)));
+    }
+
+    pub(crate) fn remove_vt(&self, id: u32) -> Option<Arc<VtLock>> {
+        self.vts.write().unwrap_or_else(|p| p.into_inner()).remove(&id)
+    }
+
+    pub(crate) fn vt_ids(&self) -> Vec<u32> {
+        self.vts.read().unwrap_or_else(|p| p.into_inner()).keys().copied().collect()
+    }
+
+    /// Global lock order: `network.view` -> `VtLock` -> `core.state` -> `core.vts` -> `conn.outbox`.
     pub fn lock(&self) -> StateGuard<'_> {
         let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         #[cfg(debug_assertions)]
@@ -296,7 +333,7 @@ impl Core {
     }
 
     pub fn save(&self, st: &State) {
-        self.dirty.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.dirty.store(false, std::sync::atomic::Ordering::Release);
         let bytes = serde_json::to_vec(&st.reg).expect("registry serializes");
         self.registry_writer.save(bytes);
     }
@@ -332,7 +369,7 @@ impl Core {
     /// For frequent changes a crash may lose (the next start rebuilds them):
     /// saved within `SAVE_SOON`, once for a burst. Call with the lock held.
     pub fn save_soon(&self) {
-        if !self.dirty.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        if !self.dirty.swap(true, std::sync::atomic::Ordering::AcqRel) {
             self.save_due.notify_one();
         }
     }
@@ -342,7 +379,7 @@ impl Core {
             self.save_due.notified().await;
             tokio::time::sleep(SAVE_SOON).await;
             let st = self.lock();
-            if self.dirty.load(std::sync::atomic::Ordering::SeqCst) {
+            if self.dirty.load(std::sync::atomic::Ordering::Acquire) {
                 self.save(&st);
             }
         }
@@ -354,17 +391,20 @@ impl Core {
     }
 
     /// A program ended: record it, keep its final screen on disk, let the holder forget it.
-    pub fn finish(&self, st: &mut State, id: u32, exit: Exit) {
+    pub fn finish(&self, id: u32, exit: Exit) {
+        let vt_arc = self.vt(id);
+        let mut vt = vt_arc.as_ref().map(|v| v.lock());
+        let mut st = self.lock();
         let reason = finish_reason(st.killing.contains(&id), st.stopping, platform::host_shutdown_in_progress());
         if let Some(link) = st.link(id) {
             link.send(&proto::frame(proto::RELEASE, id, &[]));
         }
-        self.record_finish(st, id, exit, reason);
-        self.save(st);
+        self.record_finish(&mut st, vt.as_deref_mut(), id, exit, reason);
+        self.save(&st);
         self.changed.notify_waiters();
     }
 
-    pub(crate) fn record_finish(&self, st: &mut State, id: u32, exit: Exit, reason: &str) {
+    pub(crate) fn record_finish(&self, st: &mut State, vt: Option<&mut TerminalVt>, id: u32, exit: Exit, reason: &str) {
         if !st.reg.terminals.get(&id).is_some_and(|t| t.is_live()) {
             return;
         }
@@ -397,19 +437,19 @@ impl Core {
             let _ = self.jobs.send(crate::notes::Job::Orphaned(id));
             crate::remote::orphaned_afar(self, st, id); // before `--rm` forgets where it reached
         }
-        if let (Some(relay), Some(screen)) = (st.relays.get_mut(&id), st.screens.get_mut(&id)) {
-            relay.flush(screen);
+        if let Some(vt) = vt {
+            vt.relay.flush(&mut vt.screen);
+            self.queue_resize_paints(st, &vt.screen, id, None);
+            if let Some(snapshot) = vt.screen.snapshot()
+                && let Err(e) = write_atomic(&self.snapshot_path(id), &snapshot)
+            {
+                let _ = writeln!(io::stderr(), "core: cannot save screen of {}: {e}", crate::terminals::address(id));
+            }
         }
-        self.queue_resize_paints(st, id, None);
         for v in st.viewers.remove(&id).unwrap_or_default() {
             v.conn.with(|out| out.finish(v.channel, end.to_string().as_bytes()));
         }
-        st.relays.remove(&id);
-        if let Some(snapshot) = st.screens.remove(&id).and_then(|s| s.snapshot())
-            && let Err(e) = write_atomic(&self.snapshot_path(id), &snapshot)
-        {
-            let _ = writeln!(io::stderr(), "core: cannot save screen of {}: {e}", crate::terminals::address(id));
-        }
+        self.remove_vt(id);
         // `--rm`: gone now, unless a run or its parent is waiting for the result.
         let rm = st.reg.terminals.get(&id).is_some_and(|t| {
             !t.is_live()
@@ -436,15 +476,20 @@ impl Core {
         }
     }
 
-    /// The screen text of a live or finished terminal.
-    pub fn screen_text(&self, st: &State, id: u32) -> Option<String> {
-        match st.screens.get(&id) {
-            Some(screen) => Some(screen.plain_text()),
-            None => std::fs::read(self.snapshot_path(id))
-                .ok()
-                .and_then(|bytes| Screen::restore(&bytes, self.history_bytes()))
-                .map(|s| s.plain_text()),
+    /// The screen text of a live or finished terminal (must not hold `Core::state`).
+    pub fn screen_text(&self, id: u32) -> Option<String> {
+        if let Some(vt) = self.vt(id) {
+            return Some(vt.lock().screen.plain_text());
         }
+        self.saved_screen_text(id)
+    }
+
+    /// The saved snapshot text of a finished terminal (safe under `Core::state`).
+    pub fn saved_screen_text(&self, id: u32) -> Option<String> {
+        std::fs::read(self.snapshot_path(id))
+            .ok()
+            .and_then(|bytes| Screen::restore(&bytes, self.history_bytes()))
+            .map(|s| s.plain_text())
     }
 
     pub fn remove(&self, st: &mut State, id: u32) {
@@ -485,8 +530,9 @@ impl Core {
         let all_done = |st: &State| {
             ids.iter().all(|id| !st.reg.terminals.get(id).is_some_and(|t| t.is_live() && t.holder.is_some()))
         };
-        {
+        let to_finish: Vec<u32> = {
             let mut st = self.lock();
+            let mut to_finish = Vec::new();
             for &id in ids {
                 if st.killing.contains(&id)
                     && let Some(resume) = st.reg.terminals.get_mut(&id).and_then(|t| t.resume.take())
@@ -499,15 +545,34 @@ impl Core {
                     .get(&id)
                     .is_some_and(|t| t.is_live() && (t.holder.is_none() || (t.reason.is_some() && t.pid.is_none())))
                 {
+                    to_finish.push(id);
+                }
+            }
+            if to_finish.is_empty() {
+                self.save(&st);
+            }
+            to_finish
+        };
+        if !to_finish.is_empty() {
+            for id in to_finish {
+                let vt_arc = self.vt(id);
+                let mut vt = vt_arc.as_ref().map(|v| v.lock());
+                let mut st = self.lock();
+                if st
+                    .reg
+                    .terminals
+                    .get(&id)
+                    .is_some_and(|t| t.is_live() && (t.holder.is_none() || (t.reason.is_some() && t.pid.is_none())))
+                {
                     let reason = if st.killing.contains(&id) { "killed" } else { "server_stop" };
                     if let Some(link) = st.link(id) {
                         link.send(&proto::json_frame(proto::SIGNAL, id, &proto::Signal { signal: signal::KILL }));
                         link.send(&proto::frame(proto::RELEASE, id, &[]));
                     }
-                    self.record_finish(&mut st, id, Exit { code: None, signal: None }, reason);
+                    self.record_finish(&mut st, vt.as_deref_mut(), id, Exit { code: None, signal: None }, reason);
                 }
             }
-            self.save(&st);
+            self.save(&self.lock());
         }
         for (signal, wait) in [(signal::HUP, 500), (signal::TERM, 500), (signal::KILL, 2000)] {
             {
@@ -574,17 +639,20 @@ impl Core {
         if scopes.is_empty() {
             return;
         }
-        self.sweeps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.sweeps.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let sweeps = self.sweeps.clone();
+        let changed = self.changed.clone();
         std::thread::spawn(move || {
+            platform::set_background_qos();
             crate::sweep::sweep(&scopes);
-            sweeps.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            sweeps.fetch_sub(1, std::sync::atomic::Ordering::Release);
+            changed.notify_waiters();
         });
     }
 
     fn wait_for_sweeps(&self) {
         let deadline = Instant::now() + Duration::from_secs(6);
-        while self.sweeps.load(std::sync::atomic::Ordering::SeqCst) > 0 && Instant::now() < deadline {
+        while self.sweeps.load(std::sync::atomic::Ordering::Acquire) > 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(25));
         }
     }
@@ -594,34 +662,32 @@ impl Core {
         self.wait_for_sweeps();
         self.goodbye(Goodbye::Handover);
         self.wait_for_sweeps(); // a holder that died during goodbye left one
+        // Goodbye has consumed all output before the holder's cutoff. Flush and
+        // snapshot every screen outside the state lock.
+        let mut replies_out = std::collections::BTreeMap::new();
+        for id in self.vt_ids() {
+            let Some(vt_arc) = self.vt(id) else { continue };
+            let mut vt = vt_arc.lock();
+            let TerminalVt { screen, relay } = &mut *vt;
+            let replies = relay.end_wait();
+            if !replies.is_empty() {
+                replies_out.insert(id, replies);
+            }
+            relay.flush(screen);
+            if let Some(snapshot) = screen.snapshot() {
+                let _ = write_atomic(&self.snapshot_path(id), &snapshot);
+            }
+        }
         {
             let mut st = self.lock();
             st.holders.clear();
-            // Goodbye has consumed all output before the holder's cutoff. Carry
-            // replies taken out of the screen, including those from that last output.
-            st.reg.replies = st
-                .relays
-                .iter_mut()
-                .filter_map(|(id, relay)| {
-                    let replies = relay.end_wait();
-                    (!replies.is_empty()).then_some((*id, replies))
-                })
-                .collect();
+            st.reg.replies = replies_out;
             st.reg.drafts = st
                 .gates
                 .iter()
                 .filter(|(id, _)| st.reg.terminals.get(*id).is_some_and(|t| t.is_live()))
                 .filter_map(|(id, gate)| Some((*id, gate.snapshot()?)))
                 .collect();
-            let State { screens, relays, .. } = &mut *st;
-            for (id, screen) in screens.iter_mut() {
-                if let Some(relay) = relays.get_mut(id) {
-                    relay.flush(screen);
-                }
-                if let Some(snapshot) = screen.snapshot() {
-                    let _ = write_atomic(&self.snapshot_path(*id), &snapshot);
-                }
-            }
             self.save(&st);
         }
         self.registry_writer.flush().await
@@ -640,13 +706,13 @@ impl Core {
         self.wait_for_sweeps();
         self.goodbye(Goodbye::Shutdown);
         self.wait_for_sweeps(); // a holder that died during goodbye left one
-        {
+        for id in live {
+            let vt_arc = self.vt(id);
+            let mut vt = vt_arc.as_ref().map(|v| v.lock());
             let mut st = self.lock();
-            for id in live {
-                self.record_finish(&mut st, id, Exit { code: None, signal: None }, "server_stop");
-            }
-            self.save(&st);
+            self.record_finish(&mut st, vt.as_deref_mut(), id, Exit { code: None, signal: None }, "server_stop");
         }
+        self.save(&self.lock());
         self.flush_saved().await
     }
 }

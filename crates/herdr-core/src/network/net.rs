@@ -1,11 +1,11 @@
 use super::chain::{RelayEndpoint, hex_decode_32};
+use ::aws_lc_rs::digest::{SHA256, digest};
 use iroh::endpoint::{BindError, BindOpts, ConnectError, ConnectingError, Connection, QuicTransportConfig, presets};
 use iroh::{Endpoint, RelayMap, RelayMode, SecretKey, Watcher};
 use rustls::client::WebPkiServerVerifier;
 use rustls::crypto::{CryptoProvider, aws_lc_rs};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, RootCertStore, SignatureScheme, client::danger::*};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
@@ -197,7 +197,7 @@ impl ServerCertVerifier for HostTlsVerifier {
             _ => String::new(),
         };
         if let Some(pin) = self.pins.get(&host_key) {
-            let ca = chain.last().filter(|ca| Sha256::digest(ca.as_ref()).as_slice() == pin);
+            let ca = chain.last().filter(|ca| digest(&SHA256, ca.as_ref()).as_ref() == pin);
             let ca = ca.ok_or(rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer))?;
             let mut roots = RootCertStore::empty();
             roots.add(ca.clone().into_owned())?;
@@ -631,7 +631,7 @@ mod tests {
 
         let ca_der = CertificateDer::from(ca_cert.der().to_vec());
         let leaf_der = CertificateDer::from(leaf_cert.der().to_vec());
-        let pin: [u8; 32] = Sha256::digest(ca_der.as_ref()).into();
+        let pin: [u8; 32] = digest(&SHA256, ca_der.as_ref()).as_ref().try_into().expect("sha256 is 32 bytes");
         let now = UnixTime::now();
 
         let pins = BTreeMap::from([("RELAY.LOCAL".into(), pin), ("[::1]".into(), pin)]);

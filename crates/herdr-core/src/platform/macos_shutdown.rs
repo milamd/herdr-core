@@ -291,8 +291,8 @@ mod tests {
             };
             assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
             assert_eq!(child.wait().unwrap().code(), Some(1));
-            let mut st = core.lock();
-            core.finish(&mut st, id, Exit { code: Some(1), signal: None });
+            core.finish(id, Exit { code: Some(1), signal: None });
+            let st = core.lock();
             assert_eq!(st.reg.terminals[&id].is_live(), !killed);
             assert_eq!(st.reg.terminals[&id].reason.as_deref(), Some(if killed { "killed" } else { "host_shutdown" }));
         }

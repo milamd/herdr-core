@@ -5,18 +5,56 @@
 
 mod output;
 
-use self::output::{Abort, OutputQueue, TURN};
+use self::output::{Abort, OutputQueue, TURN, Ticket};
 use crate::holder_proto::{self as proto, Exit, Goodbye, HeldTerminal};
 use crate::paths::Paths;
-use crate::platform::{self, Process, Pty, Stream};
+use crate::platform::{self, Process, Pty, PumpFlow, PumpResume, Stream};
 use std::collections::{HashMap, VecDeque};
-use std::io::{self, Read, Write};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::io::{self, Write};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 const TAIL_BYTES: usize = 1 << 20;
 const EXIT_DRAIN: Duration = Duration::from_millis(200);
 const BYE_DEADLINE: Duration = Duration::from_secs(5);
+const RESTART_WINDOW: Duration = Duration::from_secs(300);
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
+
+#[derive(Debug, PartialEq, Eq)]
+enum Supervise {
+    Stop,
+    Park,
+    Wait(Duration),
+    Act,
+}
+
+fn supervise_next(
+    stopping: bool,
+    connected: bool,
+    core_left: Instant,
+    grace: Duration,
+    restarts: &[Instant],
+    now: Instant,
+) -> Supervise {
+    if stopping {
+        return Supervise::Stop;
+    }
+    if connected {
+        return Supervise::Park;
+    }
+    let elapsed = now.saturating_duration_since(core_left);
+    if let Some(wait) = grace.checked_sub(elapsed).filter(|d| !d.is_zero()) {
+        return Supervise::Wait(wait);
+    }
+    let recent = restarts.iter().filter(|t| now.saturating_duration_since(**t) < RESTART_WINDOW).count();
+    let backoff = (grace * 2u32.pow(recent.min(6) as u32)).min(MAX_BACKOFF);
+    if let Some(last) = restarts.last()
+        && let Some(wait) = backoff.checked_sub(now.saturating_duration_since(*last)).filter(|d| !d.is_zero())
+    {
+        return Supervise::Wait(wait);
+    }
+    Supervise::Act
+}
 
 struct Term {
     serial: u64,
@@ -77,6 +115,22 @@ struct Holder {
     socket: std::path::PathBuf,
     /// A newer build took over: exit once the last terminal is gone.
     draining: std::sync::atomic::AtomicBool,
+    pump: OnceLock<platform::PtyPump>,
+}
+
+struct OutputResume {
+    output: Arc<OutputQueue>,
+    ticket: Ticket,
+}
+
+impl PumpResume for OutputResume {
+    fn is_paused(&self) -> bool {
+        self.output.is_backpressured(self.ticket)
+    }
+
+    fn wait(&self) {
+        self.output.wait_to_resume(self.ticket);
+    }
 }
 
 /// Runs a holder on `socket` (each holder has its own; the core picks the path).
@@ -111,7 +165,16 @@ pub fn run(socket: std::path::PathBuf) -> io::Result<()> {
         paths,
         socket,
         draining: Default::default(),
+        pump: OnceLock::new(),
     });
+    let (data_h, resumed_h, done_h) = (holder.clone(), holder.clone(), holder.clone());
+    let pump = platform::PtyPump::new(
+        TURN,
+        Arc::new(move |id, serial, bytes| data_h.on_output(id, serial, bytes)),
+        Arc::new(move |id, serial| resumed_h.on_resumed(id, serial)),
+        Arc::new(move |id, serial| done_h.on_done(id, serial)),
+    )?;
+    let _ = holder.pump.set(pump);
     let supervisor = holder.clone();
     std::thread::spawn(move || supervisor.supervise());
     for stream in listener.incoming() {
@@ -140,7 +203,7 @@ impl Holder {
     }
 
     fn exit_if_drained(&self, st: &State) {
-        if self.draining.load(std::sync::atomic::Ordering::SeqCst) && st.terms.is_empty() {
+        if self.draining.load(std::sync::atomic::Ordering::Acquire) && st.terms.is_empty() {
             self.exit();
         }
     }
@@ -160,6 +223,7 @@ impl Holder {
             core.abort(false);
             st.previous = "crash";
             st.core_left = Instant::now();
+            self.changed.notify_all();
         }
     }
 
@@ -185,6 +249,7 @@ impl Holder {
         st.previous = if delivered { "handover" } else { "crash" };
         st.handover = None;
         st.core_left = Instant::now();
+        self.changed.notify_all();
         st
     }
 
@@ -237,7 +302,7 @@ impl Holder {
                 pid: std::process::id(),
                 build: crate::client::build_id(),
                 login_session: self.login_session,
-                draining: self.draining.load(std::sync::atomic::Ordering::SeqCst),
+                draining: self.draining.load(std::sync::atomic::Ordering::Acquire),
                 previous: st.previous.into(),
                 terminals: ids
                     .iter()
@@ -261,9 +326,10 @@ impl Holder {
                 let (a, b) = t.tail.as_slices();
                 out.extend(proto::frame(proto::TAIL, *id, &[a, b].concat()[tail_start(t)..]));
             }
-            let output = Arc::new(OutputQueue::new(out));
+            let output = Arc::new(OutputQueue::with_wake(out, self.pump.get().expect("pump ready").waker()));
             let generation = st.generation;
             st.core = Some(Core { generation, output: output.clone(), stream: kept });
+            self.changed.notify_all();
             (generation, output)
         };
         let holder = self.clone();
@@ -316,6 +382,9 @@ impl Holder {
                 proto::RELEASE => {
                     st.core.as_ref().expect("current core").output.retire(id);
                     if let Some(t) = st.terms.remove(&id) {
+                        if let Some(pump) = self.pump.get() {
+                            pump.remove(id, t.serial);
+                        }
                         // Leftover jobs may still hold the PTY (or, on macOS,
                         // survive after XNU revokes the PTY on leader exit).
                         t.pty.hang_up(t.pid, !t.reader_done);
@@ -324,7 +393,7 @@ impl Holder {
                     self.exit_if_drained(&st);
                 }
                 proto::DRAIN => {
-                    self.draining.store(true, std::sync::atomic::Ordering::SeqCst);
+                    self.draining.store(true, std::sync::atomic::Ordering::Release);
                     self.exit_if_drained(&st);
                 }
                 proto::GOODBYE => {
@@ -332,6 +401,7 @@ impl Holder {
                     let output = st.core.as_ref().expect("current core").output.clone();
                     if mode == Goodbye::Shutdown {
                         st.stopping = true;
+                        self.changed.notify_all();
                         // A spawn may have completed after the core gave up waiting.
                         // End its program and foreground job, not detached descendants.
                         for t in st.terms.values().filter(|t| t.exit.is_none()) {
@@ -368,7 +438,7 @@ impl Holder {
         if let Some(t) = st.terms.get(&id) {
             return self.respond(st, id, proto::json_frame(proto::SPAWNED, id, &proto::Spawned { pid: t.pid }));
         }
-        if self.draining.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.draining.load(std::sync::atomic::Ordering::Acquire) {
             return self.respond(
                 st,
                 id,
@@ -382,14 +452,14 @@ impl Holder {
             );
         }
         let started = platform::spawn_pty(&spec.argv, &spec.env, &spec.cwd, spec.cols, spec.rows)
-            .and_then(|(pty, child)| Ok((pty.reader()?, pty.writer()?, pty, child)));
+            .and_then(|(pty, child)| Ok((pty.writer()?, pty, child)));
         let frame = match started {
             Err(e) => {
                 let error = format!("cannot start {:?}: {e}", spec.argv.first().map_or("", |s| s.as_str()));
                 let _ = writeln!(io::stderr(), "holder: {}: {error}", crate::terminals::address(id));
                 proto::json_frame(proto::SPAWN_FAILED, id, &proto::SpawnFailed { error })
             }
-            Ok((reader, mut writer, pty, child)) => {
+            Ok((mut writer, pty, child)) => {
                 let pid = child.id();
                 let (input, queued) = std::sync::mpsc::channel::<Vec<u8>>();
                 std::thread::spawn(move || {
@@ -401,13 +471,14 @@ impl Holder {
                 });
                 st.next_term += 1;
                 let serial = st.next_term;
+                let pty = Arc::new(pty);
                 st.terms.insert(
                     id,
                     Term {
                         serial,
                         pid,
                         input,
-                        pty: Arc::new(pty),
+                        pty: pty.clone(),
                         cols: spec.cols,
                         rows: spec.rows,
                         tail: VecDeque::new(),
@@ -418,8 +489,11 @@ impl Holder {
                         drains_since: Some(Instant::now()),
                     },
                 );
-                let (holder, waiter) = (self.clone(), self.clone());
-                std::thread::spawn(move || holder.pump(id, serial, reader));
+                let waiter = self.clone();
+                if let Err(e) = self.pump.get().expect("pump ready").add(id, serial, &pty) {
+                    let _ = writeln!(io::stderr(), "holder: pump {}: {e}", crate::terminals::address(id));
+                    self.on_done(id, serial);
+                }
                 std::thread::spawn(move || waiter.reap(id, serial, child));
                 proto::json_frame(proto::SPAWNED, id, &proto::Spawned { pid })
             }
@@ -428,37 +502,33 @@ impl Holder {
     }
 
     /// Reads into the recovery tail even while between cores.
-    fn pump(&self, id: u32, serial: u64, mut reader: impl Read) {
-        let mut buf = [0; TURN];
-        loop {
-            let n = match reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => break, // EIO: every slave side closed
-            };
-            let mut st = self.lock();
-            let Some(t) = st.terms.get_mut(&id).filter(|t| t.serial == serial) else { return };
-            t.tail.extend(&buf[..n]);
-            let excess = t.tail.len().saturating_sub(TAIL_BYTES);
-            t.tail.drain(..excess);
-            t.raw_offset += excess as u64;
-            if t.exit.is_some() {
-                continue;
-            }
-            let Some(core) = &st.core else { continue };
-            let Some(ticket) = core.output.push_output(id, &buf[..n]) else { continue };
-            let output = core.output.clone();
-            st.terms.get_mut(&id).expect("just found").drains_since = None;
-            drop(st);
-            output.wait_to_resume(ticket);
-            let mut st = self.lock();
-            let Some(t) = st.terms.get_mut(&id).filter(|t| t.serial == serial) else { return };
-            // The next read uses the then-current connection, even if this wait
-            // ended because the previous one was sealed or replaced.
-            t.drains_since = Some(Instant::now());
-            self.changed.notify_all();
+    fn on_output(&self, id: u32, serial: u64, bytes: &[u8]) -> PumpFlow {
+        let mut st = self.lock();
+        let Some(t) = st.terms.get_mut(&id).filter(|t| t.serial == serial) else { return PumpFlow::Stop };
+        t.tail.extend(bytes);
+        let excess = t.tail.len().saturating_sub(TAIL_BYTES);
+        t.tail.drain(..excess);
+        t.raw_offset += excess as u64;
+        if t.exit.is_some() {
+            return PumpFlow::Continue;
         }
+        let Some(core) = &st.core else { return PumpFlow::Continue };
+        let Some(ticket) = core.output.push_output(id, bytes) else { return PumpFlow::Continue };
+        let output = core.output.clone();
+        st.terms.get_mut(&id).expect("just found").drains_since = None;
+        PumpFlow::Pause(Box::new(OutputResume { output, ticket }))
+    }
+
+    fn on_resumed(&self, id: u32, serial: u64) {
+        let mut st = self.lock();
+        let Some(t) = st.terms.get_mut(&id).filter(|t| t.serial == serial) else { return };
+        // The next read uses the then-current connection, even if this wait
+        // ended because the previous one was sealed or replaced.
+        t.drains_since = Some(Instant::now());
+        self.changed.notify_all();
+    }
+
+    fn on_done(&self, id: u32, serial: u64) {
         if let Some(t) = self.lock().terms.get_mut(&id).filter(|t| t.serial == serial) {
             t.reader_done = true;
         }
@@ -502,31 +572,65 @@ impl Holder {
 
     /// Starts a core when the last one crashed and none came back in time.
     fn supervise(&self) {
+        platform::set_background_qos();
+        let mut st = self.lock();
         loop {
-            std::thread::sleep(self.grace.min(Duration::from_millis(100)));
-            let mut st = self.lock();
-            if st.stopping || st.core.is_some() || st.handover.is_some() || st.core_left.elapsed() < self.grace {
-                continue;
-            }
-            if st.terms.is_empty() {
-                self.exit();
-            }
             let now = Instant::now();
-            st.restarts.retain(|t| now.duration_since(*t) < Duration::from_secs(300));
-            let backoff = self.grace * 2u32.pow(st.restarts.len().min(6) as u32);
-            if st.restarts.last().is_some_and(|t| now.duration_since(*t) < backoff.min(Duration::from_secs(60))) {
-                continue;
-            }
-            st.restarts.push(now);
-            st.core_left = now;
-            drop(st);
-            if !platform::holder_can_start_core(self.login_session) {
-                let _ = writeln!(io::stderr(), "holder: original GUI login unavailable; waiting for a fresh launcher");
-                continue;
-            }
-            if let Err(e) = crate::client::spawn_core(&self.paths, false) {
-                let _ = writeln!(io::stderr(), "holder: cannot start core: {e:?}");
+            let connected = st.core.is_some() || st.handover.is_some();
+            match supervise_next(st.stopping, connected, st.core_left, self.grace, &st.restarts, now) {
+                Supervise::Stop => return,
+                Supervise::Park => {
+                    st = self.changed.wait(st).unwrap_or_else(|p| p.into_inner());
+                }
+                Supervise::Wait(delay) => {
+                    st = self.changed.wait_timeout(st, delay).unwrap_or_else(|p| p.into_inner()).0;
+                }
+                Supervise::Act => {
+                    if st.terms.is_empty() {
+                        self.exit();
+                    }
+                    st.restarts.retain(|t| now.duration_since(*t) < RESTART_WINDOW);
+                    st.restarts.push(now);
+                    st.core_left = now;
+                    drop(st);
+                    if !platform::holder_can_start_core(self.login_session) {
+                        let _ = writeln!(
+                            io::stderr(),
+                            "holder: original GUI login unavailable; waiting for a fresh launcher"
+                        );
+                    } else if let Err(e) = crate::client::spawn_core(&self.paths, false) {
+                        let _ = writeln!(io::stderr(), "holder: cannot start core: {e:?}");
+                    }
+                    st = self.lock();
+                }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supervise_next_parks_waits_stops_and_acts() {
+        let base = Instant::now();
+        let grace = Duration::from_secs(3);
+        assert_eq!(supervise_next(true, false, base, grace, &[], base), Supervise::Stop);
+        assert_eq!(supervise_next(false, true, base, grace, &[], base), Supervise::Park);
+        assert_eq!(
+            supervise_next(false, false, base, grace, &[], base + Duration::from_secs(1)),
+            Supervise::Wait(Duration::from_secs(2))
+        );
+        assert_eq!(supervise_next(false, false, base, grace, &[], base + grace), Supervise::Act);
+        let restarts = [base + grace];
+        assert_eq!(
+            supervise_next(false, false, base, grace, &restarts, base + grace + Duration::from_secs(1)),
+            Supervise::Wait(Duration::from_secs(5))
+        );
+        assert_eq!(
+            supervise_next(false, false, base, grace, &restarts, base + grace + Duration::from_secs(6)),
+            Supervise::Act
+        );
     }
 }

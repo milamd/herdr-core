@@ -495,8 +495,6 @@ impl Network {
         let mut st = core.lock();
         let ssh_ids: BTreeSet<String> =
             st.machines.iter().filter(|m| !is_network_machine(m)).map(|m| m.id.clone()).collect();
-        let mut taken_names: BTreeSet<String> =
-            st.machines.iter().filter(|m| !is_network_machine(m)).map(|m| m.name.clone()).collect();
 
         let mut removed = Vec::new();
         st.machines.retain(|m| {
@@ -518,64 +516,7 @@ impl Network {
             crate::remote::forget(core, &mut st, &id);
         }
 
-        let mut added = Vec::new();
-        let outgoing: Vec<(EndpointId, bool)> = view
-            .state
-            .members
-            .values()
-            .filter(|m| m.key != me && view.trusts(me, m.key, true))
-            .map(|m| (m.key, view.local.hidden.contains(&m.key)))
-            .collect();
-
-        for (key, temporary) in outgoing {
-            let learned = view.peer_cores.get(&key);
-            if learned.is_some_and(|c| c.id == core.info.id || ssh_ids.contains(&c.id)) {
-                continue;
-            }
-            let target = format!("{TARGET}{key}");
-            let expected_id = learned.map(|c| c.id.clone()).unwrap_or_else(|| target.clone());
-            let expected_host = learned.map(|c| c.name.clone()).unwrap_or_default();
-            let name = disambiguate_machine_name(view.local.display_name_for(&view.state, key), key, |n| {
-                n == core.info.name
-                    || n == core.info.id
-                    || taken_names.contains(n)
-                    || st.peers.iter().any(|(other, p)| {
-                        *other != expected_id
-                            && (other == n || p.name == n)
-                            && crate::remote::ssh_peer_claims(&st, other)
-                    })
-            });
-            taken_names.insert(name.clone());
-            crate::remote::assign_peer_name(core, &mut st, &expected_id, &name);
-
-            if let Some(pos) = st.machines.iter().position(|m| m.target == target) {
-                let (old_name, old_id) = (st.machines[pos].name.clone(), st.machines[pos].id.clone());
-                st.machines[pos].host = expected_host;
-                st.machines[pos].temporary = temporary;
-                if old_id != expected_id {
-                    st.machines[pos].id = expected_id.clone();
-                    migrate_machine_id(&mut st, &old_id, &expected_id);
-                }
-                if old_name != name {
-                    st.machines[pos].name = name.clone();
-                    crate::remote::rename_mirror(core, &mut st, &expected_id, &old_name, &name);
-                }
-            } else {
-                st.machines.push(Machine {
-                    name,
-                    target,
-                    via: false,
-                    temporary,
-                    session: None,
-                    id: expected_id.clone(),
-                    host: expected_host,
-                    version: String::new(),
-                    keeps_running_after_logout: None,
-                    logout_linger_user: None,
-                });
-                added.push(expected_id);
-            }
-        }
+        let added = apply_outgoing_machines(core, &mut st, me, &view.local, &view.state, &view.peer_cores);
 
         let inbound: BTreeSet<&str> = view
             .state
@@ -798,6 +739,103 @@ fn stream_session(hello: &Value) -> Option<String> {
         .as_str()
         .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
         .map(str::to_owned)
+}
+
+fn apply_outgoing_machines(
+    core: &Core,
+    st: &mut crate::runtime::State,
+    me: EndpointId,
+    local: &store::LocalNetwork,
+    state: &chain::NetworkState,
+    peer_cores: &BTreeMap<EndpointId, crate::api::CoreInfo>,
+) -> Vec<String> {
+    let ssh_ids: BTreeSet<String> =
+        st.machines.iter().filter(|m| !is_network_machine(m)).map(|m| m.id.clone()).collect();
+    let mut taken_names: BTreeSet<String> =
+        st.machines.iter().filter(|m| !is_network_machine(m)).map(|m| m.name.clone()).collect();
+
+    let mut to_start = Vec::new();
+    let outgoing: Vec<(EndpointId, bool)> = state
+        .members
+        .values()
+        .filter(|m| m.key != me && links::allowed(state, &local.blocked, &local.seen_removed, me, m.key, true))
+        .map(|m| (m.key, local.hidden.contains(&m.key)))
+        .collect();
+
+    for (key, temporary) in outgoing {
+        let learned = peer_cores.get(&key);
+        if learned.is_some_and(|c| c.id == core.info.id || ssh_ids.contains(&c.id)) {
+            continue;
+        }
+        let target = format!("{TARGET}{key}");
+        let expected_id = learned.map(|c| c.id.clone()).unwrap_or_else(|| target.clone());
+        let expected_host = learned.map(|c| c.name.clone()).unwrap_or_default();
+        let name = disambiguate_machine_name(local.display_name_for(state, key), key, |n| {
+            n == core.info.name
+                || n == core.info.id
+                || taken_names.contains(n)
+                || st.peers.iter().any(|(other, p)| {
+                    *other != expected_id && (other == n || p.name == n) && crate::remote::ssh_peer_claims(st, other)
+                })
+        });
+        taken_names.insert(name.clone());
+        crate::remote::assign_peer_name(core, st, &expected_id, &name);
+
+        if let Some(pos) = st.machines.iter().position(|m| m.target == target) {
+            let (old_name, old_id) = (st.machines[pos].name.clone(), st.machines[pos].id.clone());
+            st.machines[pos].host = expected_host;
+            st.machines[pos].temporary = temporary;
+            if old_id != expected_id {
+                st.machines[pos].id = expected_id.clone();
+                migrate_machine_id(st, &old_id, &expected_id);
+            }
+            if old_name != name {
+                st.machines[pos].name = name.clone();
+                crate::remote::rename_mirror(core, st, &expected_id, &old_name, &name);
+            }
+        } else {
+            st.machines.push(Machine {
+                name,
+                target,
+                via: false,
+                temporary,
+                session: None,
+                id: expected_id.clone(),
+                host: expected_host,
+                version: String::new(),
+                keeps_running_after_logout: None,
+                logout_linger_user: None,
+            });
+        }
+        if !st.line_tasks.contains_key(&expected_id) {
+            to_start.push(expected_id);
+        }
+    }
+    to_start
+}
+
+/// Seed known outgoing network machines before accepting connections so an
+/// immediate `hc machine ls` after restart never observes an empty list while
+/// the async supervisor binds its UDP endpoint.
+pub(super) fn seed_machines(core: &Core, local: &store::LocalNetwork) {
+    let me = local.secret_key().public();
+    let Ok(mut state) = local.replay() else { return };
+    if let Some(proof) = &local.equivocation {
+        let prev_len = proof.a.rev as usize;
+        if let Some(prefix) = local.entries.get(..prev_len)
+            && let Ok(state_at_prev) = chain::NetworkState::replay(prefix)
+        {
+            for revoked_key in chain::revoked_union(&state_at_prev, proof) {
+                state.members.remove(&revoked_key);
+                state.revoked.insert(revoked_key);
+            }
+        }
+    }
+    if !state.is_live_member(me, chain::clock()) {
+        return;
+    }
+    let mut st = core.lock();
+    let _ = apply_outgoing_machines(core, &mut st, me, local, &state, &BTreeMap::new());
 }
 
 #[cfg(test)]

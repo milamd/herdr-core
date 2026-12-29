@@ -2,3 +2,7 @@
 # Visual C++ redistributable runs hc.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# Match libghostty-vt's macOS deployment target (minos 13.0).
+[env]
+MACOSX_DEPLOYMENT_TARGET = "13.0"

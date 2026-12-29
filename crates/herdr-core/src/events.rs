@@ -245,7 +245,7 @@ impl Core {
                 Sink::Plain { tx, behind } => match tx.try_send(line) {
                     Ok(()) => true,
                     Err(mpsc::error::TrySendError::Full(_)) => {
-                        behind.store(true, Ordering::SeqCst);
+                        behind.store(true, Ordering::Release);
                         true
                     }
                     Err(mpsc::error::TrySendError::Closed(_)) => false,
@@ -278,7 +278,7 @@ impl Core {
                 Sink::Plain { tx, behind } => match tx.try_send(line) {
                     Ok(()) => true,
                     Err(mpsc::error::TrySendError::Full(_)) => {
-                        behind.store(true, Ordering::SeqCst);
+                        behind.store(true, Ordering::Release);
                         true
                     }
                     Err(mpsc::error::TrySendError::Closed(_)) => false,

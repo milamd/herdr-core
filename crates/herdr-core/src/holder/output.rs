@@ -2,10 +2,10 @@
 
 use crate::holder_proto as proto;
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
-pub(super) const TURN: usize = 8 * 1024;
+pub(super) const TURN: usize = 16 * 1024;
 const HIGH: usize = 64 * 1024;
 const LOW: usize = 32 * 1024;
 const METADATA: usize = 64 * 1024;
@@ -95,10 +95,16 @@ pub(super) struct OutputQueue {
     state: Mutex<State>,
     ready: Condvar,
     changed: Condvar,
+    wake: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl OutputQueue {
+    #[cfg(test)]
     pub(super) fn new(startup: Vec<u8>) -> Self {
+        Self::with_wake(startup, Arc::new(|| {}))
+    }
+
+    pub(super) fn with_wake(startup: Vec<u8>, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
         Self {
             state: Mutex::new(State {
                 phase: Phase::Live,
@@ -110,6 +116,7 @@ impl OutputQueue {
             }),
             ready: Condvar::new(),
             changed: Condvar::new(),
+            wake,
         }
     }
 
@@ -160,6 +167,10 @@ impl OutputQueue {
         true
     }
 
+    pub(super) fn is_backpressured(&self, ticket: Ticket) -> bool {
+        self.lock().backpressured(ticket)
+    }
+
     pub(super) fn wait_to_resume(&self, ticket: Ticket) {
         drop(self.changed.wait_while(self.lock(), |state| state.backpressured(ticket)));
     }
@@ -179,6 +190,7 @@ impl OutputQueue {
                 })
                 .sum::<usize>();
             self.changed.notify_all();
+            (self.wake)();
         }
     }
 
@@ -253,6 +265,7 @@ impl OutputQueue {
             lane.bytes -= bytes;
             if before > LOW && lane.bytes <= LOW {
                 self.changed.notify_all();
+                (self.wake)();
             }
             if lane.items.is_empty() {
                 state.lanes.remove(&ticket.id);
@@ -266,6 +279,7 @@ impl OutputQueue {
             state.phase = Phase::Sealed;
             self.ready.notify_one();
             self.changed.notify_all();
+            (self.wake)();
         }
     }
 
@@ -284,6 +298,7 @@ impl OutputQueue {
         state.metadata = 0;
         self.ready.notify_one();
         self.changed.notify_all();
+        (self.wake)();
         Abort::Aborted
     }
 

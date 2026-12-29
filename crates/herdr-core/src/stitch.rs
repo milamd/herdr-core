@@ -265,15 +265,22 @@ impl StitchGuard {
     }
 
     fn cleanup(&self) -> (Vec<u8>, u64) {
+        let vt_arc = self.core.vt(self.id);
+        let vt = vt_arc.as_ref().map(|v| v.lock());
         let mut st = self.core.lock();
         st.stitching.remove(&self.id);
         let held = st.gates.entry(self.id).or_default().set_busy(false);
         if let Some(link) = st.link(self.id) {
             link.input(self.id, &held);
         }
-        if st.screens.contains_key(&self.id) {
-            let paints = crate::viewers::recovery_paints(&st, self.id, st.viewers.get(&self.id).into_iter().flatten());
-            let recovering = st.screens[&self.id].continuation().is_none();
+        if let Some(vt) = vt {
+            let paints = crate::viewers::recovery_paints(
+                &st,
+                &vt.screen,
+                self.id,
+                st.viewers.get(&self.id).into_iter().flatten(),
+            );
+            let recovering = vt.screen.continuation().is_none();
             let t = &st.reg.terminals[&self.id];
             let (cols, rows) = (t.cols, t.rows);
             for v in st.viewers.get_mut(&self.id).into_iter().flatten() {
@@ -320,11 +327,16 @@ impl Core {
     /// screen instead, marked incomplete (any doubt ends up here).
     pub async fn stitch(self: &Arc<Self>, id: u32, lines: usize) -> Option<Answer> {
         // Nothing printed since a read that covers this one: answer from memory.
-        let ready = |st: &crate::runtime::State| -> Result<Option<Answer>, ()> {
+        let ready = || -> Result<Option<Answer>, ()> {
+            let vt_arc = self.vt(id).ok_or(())?;
+            let vt = vt_arc.lock();
+            if !vt.screen.alt_screen() || vt.screen.wheel(true).is_empty() {
+                return Err(());
+            }
+            let st = self.lock();
             let t = st.reg.terminals.get(&id).filter(|t| t.is_live()).ok_or(())?;
-            let screen = st.screens.get(&id).ok_or(())?;
             let busy = crate::status::state(t).is_some_and(|w| matches!(w, "working" | "blocked" | "error"));
-            if !screen.alt_screen() || busy || screen.wheel(true).is_empty() {
+            if busy {
                 return Err(());
             }
             Ok(st
@@ -333,7 +345,7 @@ impl Core {
                 .filter(|(seq, capture)| st.output_seq.get(&id) == Some(seq) && capture.covers(lines))
                 .map(|(_, capture)| capture.answer(lines)))
         };
-        if let Some(answer) = ready(&self.lock()).ok()? {
+        if let Some(answer) = ready().ok()? {
             return Some(answer);
         }
         // The input queue: no send, keys or note in between. A person's keys wait.
@@ -341,8 +353,23 @@ impl Core {
         let turn = queue.lock_owned().await;
         let guard = {
             // Whatever went in while we queued (a send) may have changed that.
+            let vt_arc = self.vt(id)?;
+            let vt = vt_arc.lock();
+            if !vt.screen.alt_screen() || vt.screen.wheel(true).is_empty() {
+                return None;
+            }
             let mut st = self.lock();
-            if let Some(answer) = ready(&st).ok()? {
+            let t = st.reg.terminals.get(&id).filter(|t| t.is_live())?;
+            let busy = crate::status::state(t).is_some_and(|w| matches!(w, "working" | "blocked" | "error"));
+            if busy {
+                return None;
+            }
+            if let Some(answer) = st
+                .stitched
+                .get(&id)
+                .filter(|(seq, capture)| st.output_seq.get(&id) == Some(seq) && capture.covers(lines))
+                .map(|(_, capture)| capture.answer(lines))
+            {
                 return Some(answer);
             }
             st.gates.entry(id).or_default().set_busy(true);
@@ -498,14 +525,17 @@ impl Core {
     }
 
     fn wheel(&self, id: u32, up: bool, notches: usize) {
-        let st = self.lock();
-        if let (Some(screen), Some(link)) = (st.screens.get(&id), st.link(id)) {
-            link.input(id, &screen.wheel(up).repeat(notches));
+        let Some(vt_arc) = self.vt(id) else { return };
+        let vt = vt_arc.lock();
+        let bytes = vt.screen.wheel(up).repeat(notches);
+        drop(vt);
+        if let Some(link) = self.lock().link(id) {
+            link.input(id, &bytes);
         }
     }
 
     fn rows(&self, id: u32) -> Option<Vec<String>> {
-        self.lock().screens.get(&id).map(|s| s.screen_rows())
+        self.vt(id).map(|v| v.lock().screen.screen_rows())
     }
 
     /// A person pressed a key (or the caller cancelled): stop scrolling (any held key
@@ -518,8 +548,8 @@ impl Core {
     async fn settled(&self, id: u32, deadline: Instant, cancelled: &AtomicBool) -> Option<Vec<String>> {
         loop {
             let quiet = {
+                let sync = self.vt(id).is_some_and(|v| v.lock().screen.dec_mode(2026));
                 let st = self.lock();
-                let sync = st.screens.get(&id).is_some_and(|s| s.dec_mode(2026));
                 st.last_output.get(&id).is_none_or(|t| t.elapsed() >= SETTLE) && !sync
             };
             if quiet {
@@ -552,8 +582,8 @@ impl Core {
                 return None;
             }
             let (printed, quiet) = {
+                let sync = self.vt(id).is_some_and(|v| v.lock().screen.dec_mode(2026));
                 let st = self.lock();
-                let sync = st.screens.get(&id).is_some_and(|s| s.dec_mode(2026));
                 let quiet = st.last_output.get(&id).is_none_or(|t| t.elapsed() >= SETTLE) && !sync;
                 (st.output_seq.get(&id).copied() != seen, quiet)
             };

@@ -9,11 +9,11 @@ use super::store;
 use super::{Network, SyncState, View};
 use crate::api::CoreInfo;
 use crate::runtime::Core;
+use aws_lc_rs::digest::{SHA256, digest};
 use iroh::endpoint::{Connection, WeakConnectionHandle};
 use iroh::{EndpointAddr, EndpointId, Signature};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::SocketAddr;
@@ -50,7 +50,7 @@ pub(super) fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
 }
 
 pub(super) fn hash_token(token: &str) -> [u8; 32] {
-    Sha256::digest(token.as_bytes()).into()
+    digest(&SHA256, token.as_bytes()).as_ref().try_into().expect("sha256 is 32 bytes")
 }
 
 #[derive(Clone, Serialize, Deserialize)]

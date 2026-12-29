@@ -655,7 +655,7 @@ fn ssh_event_lines_cannot_accumulate_past_the_frame_limit() {
     }))
     .unwrap();
     let (frames, _rx) = mpsc::unbounded_channel();
-    let line = Line::new(frames, &json!({}));
+    let line = Line::new(frames, &json!({}), None);
     let half = vec![b'x'; wire::MAX_PAYLOAD / 2];
     assert!(mirror_events(&core, &machine, &line, &half));
     let mut batch = half.clone();
@@ -713,7 +713,7 @@ async fn outbound_off_callbacks_mirror_caps_key_grants_and_ssh_peer_protection()
         t.afar.insert(grant1.clone());
         t.afar.insert(sandbox.id.clone());
         t.pid = Some(999999);
-        st.screens.insert(parent_id, ghostty_vt::Terminal::new(80, 24, core.history_bytes()));
+        core.insert_vt(parent_id, ghostty_vt::Terminal::new(80, 24, core.history_bytes()));
     }
 
     let (frames, mut rx) = mpsc::unbounded_channel();

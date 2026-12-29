@@ -7,6 +7,7 @@ mod common;
 mod self_hosted;
 mod streams;
 
+use aws_lc_rs::digest::{SHA256, digest};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use cloud::{HostedRelay, MockCloud};
@@ -25,7 +26,6 @@ use rustls::crypto::{CryptoProvider, aws_lc_rs as rustls_aws_lc_rs};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use self_hosted::SelfHostedRelay;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::convert::Infallible;
 use std::future::Future;
 use std::sync::Arc;
@@ -81,7 +81,7 @@ pub(crate) fn build_pinned_pq_tls() -> (Arc<rustls::ServerConfig>, String) {
 
     let ca_der = CertificateDer::from(ca_cert.der().to_vec());
     let leaf_der = CertificateDer::from(leaf_cert.der().to_vec());
-    let ca_sha256 = hex_encode(&Sha256::digest(ca_der.as_ref()));
+    let ca_sha256 = sha256_hex(ca_der.as_ref());
     let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
 
     let cfg = rustls::ServerConfig::builder_with_provider(pq_provider())
@@ -94,7 +94,7 @@ pub(crate) fn build_pinned_pq_tls() -> (Arc<rustls::ServerConfig>, String) {
 }
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    hex_encode(&Sha256::digest(bytes))
+    hex_encode(digest(&SHA256, bytes).as_ref())
 }
 
 pub(crate) fn random_hex<const N: usize>() -> String {

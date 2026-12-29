@@ -410,7 +410,7 @@ impl Core {
         id: u32,
         quiet: Duration,
         submits: bool,
-        prepare: impl FnOnce(&State, &Terminal) -> Result<(T, Vec<Step>), RpcError>,
+        prepare: impl FnOnce(&State, &Terminal, Option<&ghostty_vt::Terminal>) -> Result<(T, Vec<Step>), RpcError>,
     ) -> Result<T, RpcError> {
         let draft = draft_timeout(&self.paths.config);
         let queue = self.lock().queues.entry(id).or_default().clone();
@@ -434,6 +434,8 @@ impl Core {
                     crate::server::check_cancelled()?;
                 }
                 let ready = {
+                    let vt_arc = self.vt(id);
+                    let vt = vt_arc.as_ref().map(|v| v.lock());
                     let mut st = self.lock();
                     let t = st.reg.terminals.get(&id).filter(|t| t.is_live()).ok_or_else(|| {
                         RpcError::new(
@@ -445,7 +447,8 @@ impl Core {
                     t.check_program()?;
                     let left = st.gates.get(&id).map_or(Duration::ZERO, |g| g.wait(quiet, submits, draft));
                     if left.is_zero() {
-                        let (out, steps) = prepare.take().expect("prepare runs once")(&st, t)?;
+                        let (out, steps) =
+                            prepare.take().expect("prepare runs once")(&st, t, vt.as_ref().map(|v| &v.screen))?;
                         let gate = st.gates.entry(id).or_default();
                         gate.busy = true;
                         let ends_draft = steps.iter().any(|step| matches!(step, Step::EndDraft(_)));
@@ -521,7 +524,7 @@ impl Core {
         }
         self.settle(id).await?;
         let (status, turn, reported) = self
-            .type_in(id, quiet(), true, |st, t| {
+            .type_in(id, quiet(), true, |_st, t, screen| {
                 let word = state_word(t);
                 if word.as_deref() == Some("blocked") && !force {
                     return Err(RpcError::new(
@@ -550,7 +553,7 @@ impl Core {
                         "nothing was typed",
                     ));
                 }
-                let screen = st.screens.get(&id).expect("live terminal has a screen");
+                let screen = screen.expect("live terminal has a screen");
                 // A template may say how its agent submits (default: Enter after 200 ms).
                 let submit = match &t.submit {
                     Some(key) => crate::keys::encode(screen, key)?,
@@ -609,8 +612,8 @@ impl Core {
 
     /// Named keys, after a person has paused typing.
     pub async fn keys(&self, id: u32, names: &[String]) -> Result<(Option<String>, u64), RpcError> {
-        self.type_in(id, quiet(), false, |st, t| {
-            let screen = st.screens.get(&id).expect("live terminal has a screen");
+        self.type_in(id, quiet(), false, |_st, t, screen| {
+            let screen = screen.expect("live terminal has a screen");
             let mut steps = Vec::new();
             for name in names {
                 let bytes = crate::keys::encode(screen, name)?;
@@ -634,10 +637,10 @@ impl Core {
         };
         let before = if reported { -1 } else { self.foreground(id).await };
         let key = self
-            .type_in(id, Duration::ZERO, false, |st, t| {
+            .type_in(id, Duration::ZERO, false, |_st, t, screen| {
                 let default = if reported { "esc" } else { "ctrl+c" };
                 let key = t.stop.clone().unwrap_or_else(|| default.into());
-                let screen = st.screens.get(&id).expect("live terminal has a screen");
+                let screen = screen.expect("live terminal has a screen");
                 let bytes = crate::keys::encode(screen, &key)?;
                 Ok((key, vec![Step::Write(bytes)]))
             })

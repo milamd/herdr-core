@@ -1,5 +1,6 @@
 use super::chain::{ChainEntry, clock, hex_decode_32, hex_encode};
 use super::net;
+use aws_lc_rs::digest::{SHA256, digest};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Bytes;
@@ -9,7 +10,6 @@ use iroh::SecretKey;
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
@@ -77,7 +77,7 @@ fn transport(msg: impl Into<String>) -> ClientError {
 }
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    hex_encode(&Sha256::digest(bytes))
+    hex_encode(digest(&SHA256, bytes).as_ref())
 }
 
 pub(crate) fn fresh_nonce() -> String {

@@ -102,7 +102,7 @@ fn about(pid: i32, _reported_cwd: impl FnOnce() -> Option<String>) -> Option<For
     let n = unsafe { libc::proc_name(pid, name.as_mut_ptr().cast(), name.len() as u32) };
     let name = String::from_utf8_lossy(&name[..n.max(0) as usize]).into_owned();
     let cwd = process_cwd(pid)?;
-    let (argv, _) = procargs(pid)?;
+    let (argv, _) = procargs_raw(pid, false)?;
     Some(Foreground { pid, name, argv, cwd })
 }
 
@@ -136,6 +136,11 @@ pub(crate) fn process_cwd(pid: i32) -> Option<String> {
 /// environment, each NUL-terminated. Returns (arguments, environment).
 #[cfg(target_os = "macos")]
 pub fn procargs(pid: i32) -> Option<(Vec<String>, Vec<u8>)> {
+    procargs_raw(pid, true)
+}
+
+#[cfg(target_os = "macos")]
+fn procargs_raw(pid: i32, include_env: bool) -> Option<(Vec<String>, Vec<u8>)> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
     let mut size: libc::size_t = 0;
     let call = |buf: *mut libc::c_void, size: &mut libc::size_t, mib: &mut [i32; 3]| unsafe {
@@ -162,7 +167,8 @@ pub fn procargs(pid: i32) -> Option<(Vec<String>, Vec<u8>)> {
         argv.push(String::from_utf8_lossy(&rest[..end]).into_owned());
         rest = &rest[end + 1..];
     }
-    Some((argv, rest.to_vec()))
+    let env = if include_env { rest.to_vec() } else { Vec::new() };
+    Some((argv, env))
 }
 
 fn shell_root(root: &Foreground) -> bool {
@@ -228,6 +234,14 @@ impl Core {
         let ms = std::env::var("HC_FOREGROUND_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(500);
         let hostname = crate::platform::hostname();
         loop {
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let live: Vec<u32> = self.lock().reg.terminals.values().filter(|t| t.is_live()).map(|t| t.id()).collect();
+            if live.is_empty() {
+                notified.await;
+                continue;
+            }
             tokio::time::sleep(Duration::from_millis(ms)).await;
             let live: Vec<u32> = self.lock().reg.terminals.values().filter(|t| t.is_live()).map(|t| t.id()).collect();
             for id in live {
@@ -235,8 +249,8 @@ impl Core {
                 let pgid = self.foreground(id).await;
                 let now = (pgid > 0).then_some(pgid).and_then(|pid| {
                     about(pid, || {
-                        let st = self.lock();
-                        reported_directory(st.screens.get(&id)?.reported_pwd()?, &hostname)
+                        let vt = self.vt(id)?;
+                        reported_directory(vt.lock().screen.reported_pwd()?, &hostname)
                     })
                 });
                 let mut st = self.lock();

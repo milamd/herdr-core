@@ -27,7 +27,7 @@ async fn image_streams_share_one_timer_task_and_keep_the_latest_deadline() {
         let id =
             st.reg.create(crate::terminals::NewTerminal { argv: vec!["sh".into()], ..Default::default() }, 0).unwrap();
         st.reg.terminals.get_mut(&id).unwrap().holder = Some("fake".into());
-        st.screens.insert(id, Screen::new(80, 24, 1 << 20));
+        core.insert_vt(id, Screen::new(80, 24, 1 << 20));
         st.holders.push(Link { writer, pid: 0, instance: "fake".into(), current: true, bye, bye_rx: None });
         id
     };
@@ -56,7 +56,7 @@ async fn image_streams_share_one_timer_task_and_keep_the_latest_deadline() {
     let timer = tokio::spawn(core.clone().expire_image_answers());
     let probe = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c";
     for _ in 0..1000 {
-        core.output(&mut core.lock(), id, probe);
+        core.output(id, probe);
         core.viewer_input(&viewer, channel, b"\x1b_Gi=31;OK\x1b\\", true);
         assert_eq!(frames.try_recv().unwrap(), proto::frame(proto::INPUT, id, b"\x1b_Gi=31;OK\x1b\\\x1b[?62;22c"));
         assert!(frames.try_recv().is_err());
@@ -66,7 +66,7 @@ async fn image_streams_share_one_timer_task_and_keep_the_latest_deadline() {
     // An old, answered wait cannot release a newer unanswered one.
     let wait = crate::relay::image_answer_wait();
     tokio::time::advance(wait / 2).await;
-    core.output(&mut core.lock(), id, probe);
+    core.output(id, probe);
     tokio::task::yield_now().await;
     tokio::time::advance(wait / 2 + Duration::from_millis(1)).await;
     tokio::task::yield_now().await;
@@ -80,7 +80,7 @@ async fn image_streams_share_one_timer_task_and_keep_the_latest_deadline() {
     // A complete answer received while input is gated owns its following DA1.
     for expire_before_release in [false, true] {
         core.lock().gates.entry(id).or_default().set_busy(true);
-        core.output(&mut core.lock(), id, probe);
+        core.output(id, probe);
         core.viewer_input(&viewer, channel, b"\x1b_Gi=31;OK\x1b\\", true);
         assert!(frames.try_recv().is_err());
         if expire_before_release {
@@ -93,23 +93,23 @@ async fn image_streams_share_one_timer_task_and_keep_the_latest_deadline() {
     }
     // The program can write DA1 in a later output chunk, after its answer was queued.
     core.lock().gates.entry(id).or_default().set_busy(true);
-    core.output(&mut core.lock(), id, b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
+    core.output(id, b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
     core.viewer_input(&viewer, channel, b"\x1b_Gi=31;OK\x1b\\", true);
-    core.output(&mut core.lock(), id, b"\x1b[c\x1b[6n\x1b[5n");
+    core.output(id, b"\x1b[c\x1b[6n\x1b[5n");
     assert_eq!(frames.try_recv().unwrap(), proto::frame(proto::INPUT, id, b"\x1b[1;1R"));
     assert!(frames.try_recv().is_err(), "later DA1 and 0n cannot overtake a queued answer");
     let held = core.lock().gates.get_mut(&id).unwrap().set_busy(false);
     assert_eq!(held, b"\x1b_Gi=31;OK\x1b\\\x1b[?62;22c\x1b[0n");
     core.lock().gates.entry(id).or_default().set_busy(true);
-    core.output(&mut core.lock(), id, probe);
+    core.output(id, probe);
     core.viewer_input(&viewer, channel, b"\x1b_Gi=31;OK\x1b\\", true);
-    core.output(&mut core.lock(), id, b"\x1b_Gi=32,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
+    core.output(id, b"\x1b_Gi=32,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
     tokio::time::advance(wait * 2).await;
     tokio::task::yield_now().await;
     assert!(frames.try_recv().is_err(), "a later expiry cannot overtake an earlier queued answer");
     let held = core.lock().gates.get_mut(&id).unwrap().set_busy(false);
     assert_eq!(held, b"\x1b_Gi=31;OK\x1b\\\x1b[?62;22c\x1b[?62;22c");
-    core.output(&mut core.lock(), id, probe);
+    core.output(id, probe);
     core.viewer_input(&viewer, channel, b"\x1b_Gi=31;OK\x1b\\\x1b_Gi=99;O", true);
     assert_eq!(
         frames.try_recv().unwrap(),
@@ -118,9 +118,9 @@ async fn image_streams_share_one_timer_task_and_keep_the_latest_deadline() {
     core.viewer_input(&viewer, channel, b"K\x1b\\", true);
     assert_eq!(frames.try_recv().unwrap(), proto::frame(proto::INPUT, id, b"K\x1b\\"));
     core.lock().gates.entry(id).or_default().set_busy(true);
-    core.output(&mut core.lock(), id, probe);
+    core.output(id, probe);
     core.viewer_input(&viewer, channel, b"\x1b_Gi=31;OK\x1b\\", true);
-    core.output(&mut core.lock(), id, b"\x1b_Gi=32,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
+    core.output(id, b"\x1b_Gi=32,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
     core.detach(&viewer, Some(channel));
     while let Ok(frame) = frames.try_recv() {
         assert_ne!(frame[0], proto::INPUT, "detaching cannot bypass an earlier queued answer");
@@ -131,7 +131,7 @@ async fn image_streams_share_one_timer_task_and_keep_the_latest_deadline() {
     let channel = attach();
     while frames.try_recv().is_ok() {}
     core.lock().gates.entry(id).or_default().set_busy(true);
-    core.output(&mut core.lock(), id, b"\x1b_Gi=33,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c\x1b[5n");
+    core.output(id, b"\x1b_Gi=33,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c\x1b[5n");
     core.detach(&viewer, Some(channel));
     while let Ok(frame) = frames.try_recv() {
         assert_ne!(frame[0], proto::INPUT, "the replies released on detach must stay in order");
@@ -155,7 +155,7 @@ async fn handover_carries_held_replies_and_answers_including_final_holder_output
         let id =
             st.reg.create(crate::terminals::NewTerminal { argv: vec!["sh".into()], ..Default::default() }, 0).unwrap();
         st.reg.terminals.get_mut(&id).unwrap().holder = Some("fake".into());
-        st.screens.insert(id, Screen::new(80, 24, 1 << 20));
+        core.insert_vt(id, Screen::new(80, 24, 1 << 20));
         st.holders.push(Link {
             writer,
             pid: 0,
@@ -185,14 +185,14 @@ async fn handover_carries_held_replies_and_answers_including_final_holder_output
         .unwrap();
     while frames.try_recv().is_ok() {}
     core.lock().gates.entry(id).or_default().set_busy(true);
-    core.output(&mut core.lock(), id, b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
+    core.output(id, b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
     core.viewer_input(&viewer, channel, b"\x1b_Gi=31;OK\x1b\\", true);
     assert!(frames.try_recv().is_err());
     let last_output = core.clone();
     let holder = std::thread::spawn(move || {
         let goodbye = frames.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(goodbye[0], proto::GOODBYE);
-        last_output.output(&mut last_output.lock(), id, b"\x1b_Gi=32,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
+        last_output.output(id, b"\x1b_Gi=32,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
         bye.send(()).unwrap();
     });
     core.handover().await.unwrap();
@@ -202,8 +202,7 @@ async fn handover_carries_held_replies_and_answers_including_final_holder_output
         let mut st = successor.lock();
         st.reg = read_state(&successor.paths.state.join("terminals.json")).unwrap();
         st.gates.clear();
-        st.relays.clear();
-        st.screens.clear();
+        successor.vts.write().unwrap().clear();
     }
     let (writer, frames) = mpsc::channel();
     let (bye, _) = mpsc::channel();
@@ -254,7 +253,7 @@ async fn plain_status_reply_precedes_the_rest_of_a_key_batch() {
         let id =
             st.reg.create(crate::terminals::NewTerminal { argv: vec!["sh".into()], ..Default::default() }, 0).unwrap();
         st.reg.terminals.get_mut(&id).unwrap().holder = Some("fake".into());
-        st.screens.insert(id, Screen::new(80, 24, 1 << 20));
+        core.insert_vt(id, Screen::new(80, 24, 1 << 20));
         st.holders.push(Link { writer, pid: 0, instance: "fake".into(), current: true, bye, bye_rx: None });
         id
     };
@@ -268,7 +267,7 @@ async fn plain_status_reply_precedes_the_rest_of_a_key_batch() {
         })
         .await;
         assert_eq!(frames.try_recv().unwrap(), proto::frame(proto::INPUT, id, b"x"));
-        core.output(&mut core.lock(), id, b"\x1b[5n");
+        core.output(id, b"\x1b[5n");
         typing.await.unwrap();
         assert_eq!(frames.try_recv().unwrap(), proto::frame(proto::INPUT, id, b"\x1b[0n"));
         assert_eq!(frames.try_recv().unwrap(), proto::frame(proto::INPUT, id, b"z"));
@@ -291,7 +290,7 @@ async fn keys_pressed_during_a_paste_follow_its_submit() {
         let id =
             st.reg.create(crate::terminals::NewTerminal { argv: vec!["sh".into()], ..Default::default() }, 0).unwrap();
         st.reg.terminals.get_mut(&id).unwrap().holder = Some("fake".into());
-        st.screens.insert(id, Screen::new(80, 24, 1 << 20));
+        core.insert_vt(id, Screen::new(80, 24, 1 << 20));
         st.holders.push(Link { writer, pid: 0, instance: "fake".into(), current: true, bye, bye_rx: None });
         id
     };
@@ -518,7 +517,7 @@ async fn a_prepared_restart_survives_sigterm_and_rejects_stop() {
     assert_eq!(error.kind, "unavailable");
     assert!(!core.lock().stopping, "a prepared handoff keeps its holders");
     crate::restart::discard(&core.paths);
-    core.restart.store(false, std::sync::atomic::Ordering::SeqCst);
+    core.restart.store(false, std::sync::atomic::Ordering::Release);
     crate::api::dispatch(&call, "server.stop", serde_json::json!({})).await.unwrap();
     assert!(crate::restart::prepare(&core, None).is_err(), "a stop already in progress wins");
     drop(core);
@@ -870,8 +869,7 @@ async fn cancelled_stitch_restores_viewport_before_releasing_busy_gate() {
             )
             .unwrap();
         st.reg.terminals.get_mut(&id).unwrap().holder = Some("fake".into());
-        st.screens.insert(id, Screen::new(40, 6, core.history_bytes()));
-        st.relays.insert(id, Relay::default());
+        core.insert_vt(id, Screen::new(40, 6, core.history_bytes()));
         id
     };
 
@@ -888,7 +886,7 @@ async fn cancelled_stitch_restores_viewport_before_releasing_busy_gate() {
     // Enter alt screen + SGR mouse wheel mode and draw bottom page (lines 45..=50).
     let mut init = b"\x1b[?1049h\x1b[?1000h\x1b[?1006h".to_vec();
     init.extend_from_slice(&render(44));
-    core.output(&mut core.lock(), id, &init);
+    core.output(id, &init);
 
     let (scrolled_up_tx, scrolled_up_rx) = tokio::sync::oneshot::channel();
     let c2 = core.clone();
@@ -905,7 +903,7 @@ async fn cancelled_stitch_restores_viewport_before_releasing_busy_gate() {
             let downs = data.matches("\x1b[<65;").count();
             if ups > 0 {
                 top = top.saturating_sub(ups);
-                c2.output(&mut c2.lock(), id, &render(top));
+                c2.output(id, &render(top));
                 if top < 44
                     && let Some(tx) = sent_up.take()
                 {
@@ -919,7 +917,7 @@ async fn cancelled_stitch_restores_viewport_before_releasing_busy_gate() {
                     if top == 44 && c2.lock().stitching.contains(&id) {
                         saw_restore_while_stitching = true;
                     }
-                    c2.output(&mut c2.lock(), id, &render(top));
+                    c2.output(id, &render(top));
                 }
             }
         }
@@ -943,7 +941,7 @@ async fn cancelled_stitch_restores_viewport_before_releasing_busy_gate() {
         assert!(Instant::now() < deadline, "cancelled stitch never finished cleanup");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let bottom = core.lock().screens[&id].screen_rows().join("\n");
+    let bottom = core.vt(id).unwrap().lock().screen.screen_rows().join("\n");
     assert!(bottom.contains("line 050"), "viewport must be restored to bottom page: {bottom}");
     assert_eq!(core.lock().gates.entry(id).or_default().viewer(b"ok", true), b"ok");
 

@@ -203,11 +203,84 @@ mod macos_bundle;
 #[cfg(target_os = "macos")]
 mod macos_launchd;
 #[cfg(target_os = "macos")]
+mod macos_pty_pump;
+#[cfg(target_os = "macos")]
 mod macos_responsibility;
 #[cfg(target_os = "macos")]
 mod macos_session;
 #[cfg(target_os = "macos")]
 mod macos_shutdown;
+
+pub trait PumpResume: Send {
+    fn is_paused(&self) -> bool;
+    fn wait(&self);
+}
+
+pub enum PumpFlow {
+    Continue,
+    Pause(Box<dyn PumpResume>),
+    Stop,
+}
+
+pub type PumpOnData = std::sync::Arc<dyn Fn(u32, u64, &[u8]) -> PumpFlow + Send + Sync>;
+pub type PumpOnEvent = std::sync::Arc<dyn Fn(u32, u64) + Send + Sync>;
+
+#[cfg(target_os = "macos")]
+pub use macos_pty_pump::PtyPump;
+
+#[cfg(not(target_os = "macos"))]
+pub struct PtyPump {
+    turn: usize,
+    on_data: PumpOnData,
+    on_resumed: PumpOnEvent,
+    on_done: PumpOnEvent,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl PtyPump {
+    pub fn new(
+        turn: usize,
+        on_data: PumpOnData,
+        on_resumed: PumpOnEvent,
+        on_done: PumpOnEvent,
+    ) -> std::io::Result<Self> {
+        Ok(Self { turn, on_data, on_resumed, on_done })
+    }
+
+    pub fn waker(&self) -> std::sync::Arc<dyn Fn() + Send + Sync> {
+        std::sync::Arc::new(|| {})
+    }
+
+    pub fn add(&self, id: u32, serial: u64, pty: &Pty) -> std::io::Result<()> {
+        use std::io::Read;
+        let mut reader = pty.reader()?;
+        let turn = self.turn;
+        let (on_data, on_resumed, on_done) = (self.on_data.clone(), self.on_resumed.clone(), self.on_done.clone());
+        std::thread::spawn(move || {
+            let mut buf = vec![0; turn];
+            loop {
+                let n = match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                };
+                match on_data(id, serial, &buf[..n]) {
+                    PumpFlow::Continue => {}
+                    PumpFlow::Pause(resume) => {
+                        resume.wait();
+                        on_resumed(id, serial);
+                    }
+                    PumpFlow::Stop => return,
+                }
+            }
+            on_done(id, serial);
+        });
+        Ok(())
+    }
+
+    pub fn remove(&self, _id: u32, _serial: u64) {}
+}
 
 /// Whether this core's systemd user manager stays alive after the last logout,
 /// and the account an administrator can enable lingering for.
@@ -297,6 +370,20 @@ pub(crate) fn raise_nofile_limit() {
     #[cfg(unix)]
     if let Err(error) = unix::raise_nofile_limit() {
         eprintln!("cannot raise open file limit; using inherited limit: {error}");
+    }
+}
+
+/// Hint the OS scheduler to prefer efficiency cores for background maintenance threads.
+pub(crate) fn set_background_qos() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(qos_class: libc::c_uint, relative_priority: libc::c_int) -> libc::c_int;
+        }
+        const QOS_CLASS_UTILITY: libc::c_uint = 0x11;
+        unsafe {
+            pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+        }
     }
 }
 

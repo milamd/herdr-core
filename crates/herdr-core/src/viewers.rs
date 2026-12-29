@@ -4,7 +4,7 @@
 use crate::holder_proto as proto;
 use crate::relay::image_answer_wait;
 use crate::rpc::RpcError;
-use crate::runtime::{Core, State};
+use crate::runtime::{Core, State, TerminalVt};
 use crate::wire::{self, Conn};
 use ghostty_vt::Rgb;
 use schemars::JsonSchema;
@@ -127,6 +127,8 @@ fn refuse_loop(st: &State, id: u32, caller: u32) -> Result<(), RpcError> {
 impl Core {
     /// Adds a viewer: queues the first paint, then every live byte follows in order.
     pub fn attach(&self, conn: &Arc<Conn>, id: u32, req: AttachRequest) -> Result<u32, RpcError> {
+        let vt_arc = self.vt(id);
+        let mut vt = vt_arc.as_ref().map(|v| v.lock());
         let mut st = self.lock();
         if let Some(caller) = req.caller {
             refuse_loop(&st, id, caller)?;
@@ -134,20 +136,20 @@ impl Core {
         if let Some(t) = st.reg.terminals.get(&id) {
             t.check_program()?;
         }
-        if !st.screens.contains_key(&id) {
+        let Some(vt) = vt.as_deref_mut() else {
             return Err(RpcError::new(
                 "finished",
                 format!("{} has finished", crate::terminals::address(id)),
                 format!("read what it left: hc read {}", crate::terminals::address(id)),
             ));
-        }
+        };
         let channel = conn.new_channel();
-        let recovering = st.screens[&id].continuation().is_none();
+        let recovering = vt.screen.continuation().is_none();
         let claim = !req.observe
             && (!req.resumed
                 || (!st.viewers.get(&id).is_some_and(|vs| vs.iter().any(|v| v.leads))
                     && ((!st.reg.terminals[&id].sized && req.size.0 > 0 && req.size.1 > 0)
-                        || req.size == st.screens[&id].size())));
+                        || req.size == vt.screen.size())));
         let viewers = st.viewers.entry(id).or_default();
         let index = viewers.len();
         viewers.push(Viewer {
@@ -165,9 +167,9 @@ impl Core {
             answers: Default::default(),
         });
         if claim {
-            self.apply_size(&mut st, id, index);
+            self.apply_size(&mut st, vt, id, index);
         }
-        let paint = first_paint(&st, id, req.history, req.size_control);
+        let paint = first_paint(&st, &vt.screen, id, req.history, req.size_control);
         let t = &st.reg.terminals[&id];
         let (cols, rows) = (t.cols, t.rows);
         let v = st.viewers.get_mut(&id).unwrap().last_mut().unwrap();
@@ -188,26 +190,31 @@ impl Core {
     /// A single runtime task owns image deadlines, including output from holder threads.
     pub async fn expire_image_answers(self: Arc<Self>) {
         loop {
-            let next = {
-                let mut st = self.lock();
+            let due: Vec<_> = {
+                let st = self.lock();
                 let now = tokio::time::Instant::now();
-                let due: Vec<_> = st
-                    .image_deadlines
+                st.image_deadlines
                     .iter()
                     .filter(|(_, (_, at))| *at <= now)
                     .map(|(&id, &(wait, _))| (id, wait))
-                    .collect();
-                for (id, wait) in due {
-                    st.image_deadlines.remove(&id);
-                    let late = st.relays.get_mut(&id).map(|r| r.expire(wait)).unwrap_or_default();
-                    let Some(gate) = st.gates.get_mut(&id) else { continue };
-                    let late = gate.viewer(&late, false);
-                    if let Some(link) = st.link(id) {
-                        link.input(id, &late);
-                    }
-                }
-                st.image_deadlines.values().map(|&(_, at)| at).min()
+                    .collect()
             };
+            for (id, wait) in due {
+                let vt_arc = self.vt(id);
+                let mut vt = vt_arc.as_ref().map(|v| v.lock());
+                let mut st = self.lock();
+                if !st.image_deadlines.get(&id).is_some_and(|&(w, _)| w == wait) {
+                    continue;
+                }
+                st.image_deadlines.remove(&id);
+                let late = vt.as_deref_mut().map(|vt| vt.relay.expire(wait)).unwrap_or_default();
+                let Some(gate) = st.gates.get_mut(&id) else { continue };
+                let late = gate.viewer(&late, false);
+                if let Some(link) = st.link(id) {
+                    link.input(id, &late);
+                }
+            }
+            let next = self.lock().image_deadlines.values().map(|&(_, at)| at).min();
             match next {
                 Some(at) => tokio::select! {
                     _ = tokio::time::sleep_until(at) => {}
@@ -218,33 +225,48 @@ impl Core {
         }
     }
 
-    /// Program output: through the relay to the screen and every viewer,
-    /// then whatever status or title it reported.
-    pub fn output(self: &Arc<Self>, st: &mut State, id: u32, bytes: &[u8]) {
-        self.resume_output(st, id, bytes, crate::runtime::now_ms());
-        st.last_output.insert(id, Instant::now());
-        *st.output_seq.entry(id).or_default() += 1;
-        let mut terminal = st.reg.terminals.get_mut(&id);
-        if let Some(t) = &mut terminal {
-            t.printed += bytes.iter().filter(|b| **b == b'\n').count() as u64;
-        }
-        // While a read scrolls the app, its frames are ours alone: viewers get one repaint after.
-        let scrolling = st.stitching.contains(&id);
-        let instance = terminal.as_ref().and_then(|t| t.holder.as_ref());
-        let State { screens, relays, viewers, holders, output_watch, gates, .. } = st;
-        let holder = holders.iter().find(|l| Some(&l.instance) == instance);
-        let Some(screen) = screens.get_mut(&id) else { return };
-        let relay = relays.entry(id).or_default();
-        relay.win32_input = terminal.as_ref().is_some_and(|t| t.win32_input);
-        let mut recovery_formats = [false; 2];
-        for viewer in viewers.get(&id).into_iter().flatten().filter(|v| v.recovering) {
-            recovery_formats[viewer.paint_slot()] = true;
-        }
+    /// Program output: parse through the relay and screen under the per-terminal
+    /// VT lock, without holding `Core::state`.
+    pub fn output(self: &Arc<Self>, id: u32, bytes: &[u8]) {
+        let Some(vt_arc) = self.vt(id) else { return };
+        let mut vt = vt_arc.lock();
+        let (scrolling, recovery_formats) = {
+            let mut st = self.lock();
+            self.resume_output(&mut st, id, bytes, crate::runtime::now_ms());
+            st.last_output.insert(id, Instant::now());
+            *st.output_seq.entry(id).or_default() += 1;
+            let terminal = st.reg.terminals.get_mut(&id);
+            let win32_input = terminal.as_ref().is_some_and(|t| t.win32_input);
+            if let Some(t) = terminal {
+                t.printed += memchr::memchr_iter(b'\n', bytes).count() as u64;
+            }
+            vt.relay.win32_input = win32_input;
+            // While a read scrolls the app, its frames are ours alone: viewers get one repaint after.
+            let scrolling = st.stitching.contains(&id);
+            let mut recovery_formats = [false; 2];
+            for viewer in st.viewers.get(&id).into_iter().flatten().filter(|v| v.recovering) {
+                recovery_formats[viewer.paint_slot()] = true;
+            }
+            (scrolling, recovery_formats)
+        };
+        let TerminalVt { screen, relay } = &mut *vt;
         let (out, recovered) = if recovery_formats.contains(&true) {
             relay.feed_to_ground(screen, bytes, recovery_formats)
         } else {
             (relay.feed(screen, bytes), None)
         };
+        let reports = screen.take_status_reports();
+        let title = screen.take_title_changed().then(|| screen.title());
+        let full_screen = screen.alt_screen();
+        let win32_input = relay.win32_input;
+
+        let mut st = self.lock();
+        if !st.reg.terminals.get(&id).is_some_and(|t| t.is_live()) {
+            return;
+        }
+        let State { reg, viewers, holders, output_watch, gates, .. } = &mut *st;
+        let instance = reg.terminals.get(&id).and_then(|t| t.holder.as_ref());
+        let holder = holders.iter().find(|l| Some(&l.instance) == instance);
         if let Some(watchers) = output_watch.get_mut(&id).filter(|_| !scrolling) {
             watchers.retain(|w| w.send(out.clone()).is_ok());
         }
@@ -259,18 +281,15 @@ impl Core {
             st.image_deadlines.insert(id, (wait, tokio::time::Instant::now() + image_answer_wait()));
             self.image_due.notify_one();
         }
-        let reports = screen.take_status_reports();
-        let title = screen.take_title_changed().then(|| screen.title());
-        let full_screen = screen.alt_screen();
         // Before any repaint below, so it carries the mode this output just set.
-        if let Some(t) = terminal.filter(|t| t.win32_input != relay.win32_input) {
-            t.win32_input = relay.win32_input;
-            self.save(st);
+        if let Some(t) = st.reg.terminals.get_mut(&id).filter(|t| t.win32_input != win32_input) {
+            t.win32_input = win32_input;
+            self.save(&st);
         }
         let recovered = recovered.map_or([None, None], |(at, paints)| {
             paints.map(|paint| {
                 paint.map(|paint| {
-                    let mut paint = paint_state(st, id, paint);
+                    let mut paint = paint_state(&st, id, paint);
                     paint.extend_from_slice(&out[at..]);
                     paint
                 })
@@ -295,15 +314,16 @@ impl Core {
             });
         }
         if !behind.is_empty() {
-            let paints = recovery_paints(st, id, behind.iter().map(|&index| &st.viewers[&id][index]));
-            let recovering = st.screens[&id].continuation().is_none();
+            let paints = recovery_paints(&st, screen, id, behind.iter().map(|&index| &st.viewers[&id][index]));
+            let recovering = screen.continuation().is_none();
             let t = &st.reg.terminals[&id];
+            let (cols, rows) = (t.cols, t.rows);
             let viewers = st.viewers.get_mut(&id).expect("viewers with queued output");
             for index in behind {
                 let v = &mut viewers[index];
                 v.recovering = recovering;
                 v.conn.with(|ob| {
-                    v.recover_paint(ob, t.cols, t.rows, paints[v.paint_slot()].as_deref().unwrap());
+                    v.recover_paint(ob, cols, rows, paints[v.paint_slot()].as_deref().unwrap());
                 });
             }
         }
@@ -311,12 +331,12 @@ impl Core {
             t.full_screen = true;
         }
         if !reports.is_empty() {
-            self.report_status(st, id, &reports);
+            self.report_status(&mut st, id, &reports);
         }
         if let Some(title) = title {
             st.reg.terminals.get_mut(&id).expect("live terminal").title = title.clone();
             self.save_soon();
-            self.emit(st, "title", id, serde_json::json!({"title": title}));
+            self.emit(&mut st, "title", id, serde_json::json!({"title": title}));
         }
     }
 
@@ -376,17 +396,32 @@ impl Core {
     }
 
     /// Typing, resizing or focusing makes a viewer the one whose size and colors count.
-    fn touch(&self, st: &mut State, conn: &Arc<Conn>, channel: u32, f: impl FnOnce(&mut Viewer)) -> Option<u32> {
+    fn touch(
+        &self,
+        st: &mut State,
+        vt: &mut TerminalVt,
+        conn: &Arc<Conn>,
+        channel: u32,
+        f: impl FnOnce(&mut Viewer),
+    ) -> Option<u32> {
         let (id, index, v) = Self::viewer(st, conn, channel)?;
         if v.observe {
             return None;
         }
         f(v);
-        self.apply_size(st, id, index);
+        self.apply_size(st, vt, id, index);
         Some(id)
     }
 
+    fn viewer_id(&self, conn: &Arc<Conn>, channel: u32) -> Option<u32> {
+        let mut st = self.lock();
+        Self::viewer(&mut st, conn, channel).map(|(id, _, _)| id)
+    }
+
     pub fn viewer_input(&self, conn: &Arc<Conn>, channel: u32, bytes: &[u8], automatic: bool) {
+        let Some(id) = self.viewer_id(conn, channel) else { return };
+        let vt_arc = self.vt(id);
+        let mut vt = vt_arc.as_ref().map(|v| v.lock());
         let mut st = self.lock();
         let Some((id, index, viewer)) = Self::viewer(&mut st, conn, channel) else { return };
         if viewer.observe || bytes.is_empty() {
@@ -407,7 +442,9 @@ impl Core {
             st.viewers.get_mut(&id).unwrap()[index].answers.input(bytes, true)
         } else {
             let input = viewer.answers.input(bytes, false);
-            self.apply_size(&mut st, id, index);
+            if let Some(vt) = vt.as_deref_mut() {
+                self.apply_size(&mut st, vt, id, index);
+            }
             input
         };
         let mut now = Vec::new();
@@ -417,7 +454,7 @@ impl Core {
         // Queue both through the gate so expiry cannot overtake them.
         for (end, query) in answered {
             now.extend(st.gates.entry(id).or_default().image_answer(&bytes[from..end], !automatic, viewer));
-            let waited = st.relays.get_mut(&id).map(|r| r.answered(&[(end, query)])).unwrap_or_default();
+            let waited = vt.as_deref_mut().map(|vt| vt.relay.answered(&[(end, query)])).unwrap_or_default();
             now.extend(st.gates.entry(id).or_default().viewer(&waited, false));
             from = end;
         }
@@ -429,11 +466,17 @@ impl Core {
 
     pub fn viewer_resize(&self, conn: &Arc<Conn>, channel: u32, cols: u16, rows: u16) {
         if cols > 0 && rows > 0 {
-            self.touch(&mut self.lock(), conn, channel, |v| v.size = (cols, rows));
+            let Some(id) = self.viewer_id(conn, channel) else { return };
+            let Some(vt_arc) = self.vt(id) else { return };
+            let mut vt = vt_arc.lock();
+            self.touch(&mut self.lock(), &mut vt, conn, channel, |v| v.size = (cols, rows));
         }
     }
 
     pub(crate) fn viewer_facts(&self, conn: &Arc<Conn>, channel: u32, facts: Facts) {
+        let Some(id) = self.viewer_id(conn, channel) else { return };
+        let vt_arc = self.vt(id);
+        let mut vt = vt_arc.as_ref().map(|v| v.lock());
         let mut st = self.lock();
         let Some((id, index, v)) = Self::viewer(&mut st, conn, channel) else { return };
         let Facts { display, size } = facts;
@@ -446,21 +489,26 @@ impl Core {
         {
             v.size = (size.cols, size.rows);
         }
-        if v.leads {
-            self.apply_size(&mut st, id, index);
+        if v.leads
+            && let Some(vt) = vt.as_deref_mut()
+        {
+            self.apply_size(&mut st, vt, id, index);
         }
     }
 
     /// Focus changes count as activity, and reach programs that asked for them.
     pub fn viewer_focus(&self, conn: &Arc<Conn>, channel: u32, focused: bool) {
+        let Some(id) = self.viewer_id(conn, channel) else { return };
+        let Some(vt_arc) = self.vt(id) else { return };
+        let mut vt = vt_arc.lock();
         let mut st = self.lock();
         let id = if focused {
-            self.touch(&mut st, conn, channel, |_| {})
+            self.touch(&mut st, &mut vt, conn, channel, |_| {})
         } else {
             Self::viewer(&mut st, conn, channel).filter(|(_, _, v)| !v.observe).map(|(id, _, _)| id)
         };
         if let Some(id) = id
-            && st.screens.get(&id).is_some_and(|s| s.dec_mode(1004))
+            && vt.screen.dec_mode(1004)
             && let Some(link) = st.link(id)
         {
             link.input(id, if focused { b"\x1b[I" } else { b"\x1b[O" });
@@ -469,29 +517,37 @@ impl Core {
 
     /// A viewer left (`channel` = None: the whole connection went away).
     pub fn detach(&self, conn: &Arc<Conn>, channel: Option<u32>) {
-        let mut st = self.lock();
-        self.unsubscribe(&mut st, conn, channel);
-        let mut touched = Vec::new();
-        for (id, vs) in st.viewers.iter_mut() {
-            let mut answering_left = false;
-            vs.retain(|v| {
-                let leaves = Arc::ptr_eq(&v.conn, conn) && channel.is_none_or(|c| c == v.channel);
-                answering_left |= leaves && !v.observe;
-                !leaves
-            });
-            if answering_left {
-                touched.push(*id);
+        let touched = {
+            let mut st = self.lock();
+            self.unsubscribe(&mut st, conn, channel);
+            let mut touched = Vec::new();
+            for (id, vs) in st.viewers.iter_mut() {
+                let mut answering_left = false;
+                vs.retain(|v| {
+                    let leaves = Arc::ptr_eq(&v.conn, conn) && channel.is_none_or(|c| c == v.channel);
+                    answering_left |= leaves && !v.observe;
+                    !leaves
+                });
+                if answering_left {
+                    touched.push(*id);
+                }
             }
-        }
-        st.viewers.retain(|_, vs| !vs.is_empty());
+            st.viewers.retain(|_, vs| !vs.is_empty());
+            touched
+        };
         for id in touched {
-            self.answer_display_change(&mut st, id, false);
+            let vt_arc = self.vt(id);
+            let mut vt = vt_arc.as_ref().map(|v| v.lock());
+            let mut st = self.lock();
+            if let Some(vt) = vt.as_deref_mut() {
+                self.answer_display_change(&mut st, vt, id, false);
+            }
         }
     }
 
     /// Apply the claiming viewer's grid and display facts.
-    fn apply_size(&self, st: &mut State, id: u32, leader: usize) {
-        let Some(screen) = st.screens.get_mut(&id) else { return };
+    fn apply_size(&self, st: &mut State, vt: &mut TerminalVt, id: u32, leader: usize) {
+        let TerminalVt { screen, relay } = vt;
         let viewers = st.viewers.get_mut(&id).expect("claiming viewer is attached");
         let (cols, rows) = viewers[leader].size;
         // Invalid requested dimensions must not change the actual grid.
@@ -504,7 +560,6 @@ impl Core {
         if resized {
             screen.resize(cols, rows);
         }
-        let relay = st.relays.entry(id).or_default();
         let negotiated = viewers[leader].size_control;
         let report_geometry = negotiated && (resized || cell_changed || relay.geometry_owed);
         if !negotiated {
@@ -521,7 +576,7 @@ impl Core {
             } else if v.resize_notifications && resized {
                 let size = [cols.to_le_bytes(), rows.to_le_bytes()].concat();
                 v.repaint_pending = true;
-                v.conn.repaints.store(true, Ordering::SeqCst);
+                v.conn.repaints.store(true, Ordering::Release);
                 v.conn.with(|out| out.repaint(v.channel, wire::RESIZE, &size));
             }
         }
@@ -544,35 +599,50 @@ impl Core {
         if first_size {
             self.save(st);
         }
-        self.answer_display_change(st, id, report_geometry);
+        self.answer_display_change(st, vt, id, report_geometry);
     }
 
     /// Serialize only the latest grid, when a viewer has credit to receive it.
     pub fn prepare_repaints(&self, conn: &Arc<Conn>) {
         // Most wakes have nothing to repaint: they must not wait while output is parsed.
-        if !conn.repaints.load(Ordering::SeqCst) {
+        if !conn.repaints.load(Ordering::Acquire) {
             return;
         }
-        let mut st = self.lock();
-        let ids: Vec<u32> = st.viewers.keys().copied().collect();
+        let ids: Vec<u32> = {
+            let st = self.lock();
+            st.viewers
+                .iter()
+                .filter(|(_, vs)| vs.iter().any(|v| v.repaint_pending && Arc::ptr_eq(&v.conn, conn)))
+                .map(|(&id, _)| id)
+                .collect()
+        };
         for id in ids {
-            self.queue_resize_paints(&mut st, id, Some(conn));
+            let Some(vt_arc) = self.vt(id) else { continue };
+            let vt = vt_arc.lock();
+            let mut st = self.lock();
+            self.queue_resize_paints(&mut st, &vt.screen, id, Some(conn));
         }
         // Still set for a viewer without credit: its paint goes when credit wakes the writer.
-        let waiting = st.viewers.values().flatten().any(|v| v.repaint_pending && Arc::ptr_eq(&v.conn, conn));
-        conn.repaints.store(waiting, Ordering::SeqCst);
+        let waiting = self.lock().viewers.values().flatten().any(|v| v.repaint_pending && Arc::ptr_eq(&v.conn, conn));
+        conn.repaints.store(waiting, Ordering::Release);
     }
 
     /// On exit there will be no later writer pass over this screen.
-    pub(crate) fn queue_resize_paints(&self, st: &mut State, id: u32, conn: Option<&Arc<Conn>>) {
+    pub(crate) fn queue_resize_paints(
+        &self,
+        st: &mut State,
+        screen: &ghostty_vt::Terminal,
+        id: u32,
+        conn: Option<&Arc<Conn>>,
+    ) {
         let ready = |v: &Viewer| {
             v.repaint_pending && conn.is_none_or(|conn| Arc::ptr_eq(&v.conn, conn) && conn.outbox().can_send(v.channel))
         };
         if !st.viewers.get(&id).into_iter().flatten().any(ready) {
             return;
         }
-        let paint = first_paint(st, id, 0, false);
-        let recovering = st.screens[&id].continuation().is_none();
+        let paint = first_paint(st, screen, id, 0, false);
+        let recovering = screen.continuation().is_none();
         for v in st.viewers.get_mut(&id).into_iter().flatten().filter(|v| ready(v)) {
             v.conn.with(|out| {
                 out.data(v.channel, &paint);
@@ -582,12 +652,10 @@ impl Core {
         }
     }
 
-    fn answer_display_change(&self, st: &mut State, id: u32, report_geometry: bool) {
+    fn answer_display_change(&self, st: &mut State, vt: &mut TerminalVt, id: u32, report_geometry: bool) {
         let answering = answering(st.viewers.get(&id));
-        let State { screens, relays, gates, .. } = st;
-        let Some(screen) = screens.get_mut(&id) else { return };
-        let relay = relays.entry(id).or_default();
-        let gate = gates.entry(id).or_default();
+        let TerminalVt { screen, relay } = vt;
+        let gate = st.gates.entry(id).or_default();
         // When the last viewer leaves, release the replies that were already waiting together.
         let mut now = if answering { Vec::new() } else { gate.viewer(&relay.end_wait(), false) };
         // Display changes can notify an idle program, even without a resize or output.
@@ -638,10 +706,15 @@ fn answering(viewers: Option<&Vec<Viewer>>) -> bool {
     viewers.is_some_and(|vs| vs.iter().any(|v| !v.observe))
 }
 
-pub(crate) fn recovery_paints<'a>(st: &State, id: u32, viewers: impl Iterator<Item = &'a Viewer>) -> RecoveryPaints {
+pub(crate) fn recovery_paints<'a>(
+    st: &State,
+    screen: &ghostty_vt::Terminal,
+    id: u32,
+    viewers: impl Iterator<Item = &'a Viewer>,
+) -> RecoveryPaints {
     let mut paints = [None, None];
     for viewer in viewers {
-        paints[viewer.paint_slot()].get_or_insert_with(|| first_paint(st, id, 0, viewer.size_control));
+        paints[viewer.paint_slot()].get_or_insert_with(|| first_paint(st, screen, id, 0, viewer.size_control));
     }
     paints
 }
@@ -650,10 +723,9 @@ pub(crate) fn recovery_paints<'a>(st: &State, id: u32, viewers: impl Iterator<It
 /// program wants win32 key events (both pass through to viewers, so a new one
 /// must see them too; a viewer repainted after falling behind gets the mode
 /// either way).
-fn first_paint(st: &State, id: u32, history: usize, size_control: bool) -> Vec<u8> {
+fn first_paint(st: &State, screen: &ghostty_vt::Terminal, id: u32, history: usize, size_control: bool) -> Vec<u8> {
     #[cfg(test)]
     tests::PAINTS.with(|n| n.set(n.get() + 1));
-    let screen = &st.screens[&id];
     let mut paint = paint_state(st, id, screen.paint_with_reflow(history, size_control));
     if let Some(continuation) = screen.continuation() {
         paint.extend(continuation);

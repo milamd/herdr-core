@@ -122,7 +122,7 @@ pub(super) async fn terminal_put_begin(core: Ctx<'_>, p: PutBeginParams) -> Resu
     // the caller (an abort that overtook this begin) may have gone, or another
     // begin (for another terminal) may have taken the handle.
     let mut st = core.lock();
-    let refused = if c.gone.load(std::sync::atomic::Ordering::SeqCst) {
+    let refused = if c.gone.load(std::sync::atomic::Ordering::Acquire) {
         Some(RpcError::new("unavailable", "its connection closed", ""))
     } else if lock(&c.puts_pending).get(&p.transfer).is_some_and(|(_, aborted)| *aborted) {
         Some(RpcError::new("not_found", format!("put {} was aborted", p.transfer), ""))
@@ -243,7 +243,7 @@ pub(super) async fn terminal_put_abort(core: Ctx<'_>, p: PutTransferParams) -> R
     }
     let early = lock(&c.puts_pending).values().filter(|(_, aborted)| *aborted).count();
     if early > put::MAX_EARLY_ABORTS {
-        c.gone.store(true, std::sync::atomic::Ordering::SeqCst);
+        c.gone.store(true, std::sync::atomic::Ordering::Release);
         c.end.notify_one();
         let _ = writeln!(io::stderr(), "core: a connection aborted too many puts it never began: disconnected");
         return Err(RpcError::new("unavailable", "too many aborts of puts never begun: disconnected", ""));

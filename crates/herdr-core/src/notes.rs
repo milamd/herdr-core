@@ -154,7 +154,7 @@ impl Core {
         // Any end the parent hasn't seen is news, a success too: a background
         // build that worked is what it waits to hear. A plain program's shows its last lines.
         let last = match !t.is_live() && !t.reported {
-            true => last_lines(&self.screen_text(st, id).unwrap_or_default()),
+            true => last_lines(&self.saved_screen_text(id).unwrap_or_default()),
             false => Vec::new(),
         };
         note(t, address, &last, max_bytes)
@@ -326,7 +326,7 @@ impl Core {
     async fn type_note(&self, parent: u32) -> Result<bool, RpcError> {
         let quiet = crate::config::delivery(&self.paths.config).notes_quiet.unwrap_or_else(crate::input::quiet);
         let typed = self
-            .type_in(parent, quiet, true, |st, t| {
+            .type_in(parent, quiet, true, |st, t, screen| {
                 if !can_take_note(t) {
                     return Err(RpcError::new("busy", "the parent got busy", ""));
                 }
@@ -351,7 +351,7 @@ impl Core {
                     return Ok(((Vec::new(), delivered_seqs, stale_seqs), Vec::new()));
                 }
                 let told = kids.iter().map(|id| (*id, st.reg.terminals[id].news)).collect();
-                let bracketed = st.screens.get(&parent).is_some_and(|s| s.dec_mode(2004));
+                let bracketed = screen.is_some_and(|s| s.dec_mode(2004));
                 let steps = vec![
                     Step::Write(paste(bracketed, &text.join("\n"))),
                     Step::Pause(crate::input::PASTE_GAP),

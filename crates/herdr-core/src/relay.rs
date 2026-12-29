@@ -143,13 +143,29 @@ impl Relay {
     fn feed_pty(&mut self, screen: &mut Screen, input: &[u8], conpty: bool) -> Vec<u8> {
         let mut out = Vec::with_capacity(input.len());
         let mut run = 0;
-        for (i, &b) in input.iter().enumerate() {
+        let mut i = 0;
+        while i < input.len() {
+            if self.held.is_empty() && self.graphics.is_ground() {
+                match memchr::memchr(ESC, &input[i..]) {
+                    None => break,
+                    Some(offset) => {
+                        i += offset;
+                        pass(screen, &mut out, &input[run..i]);
+                        self.graphics.push(ESC);
+                        self.held.push(ESC);
+                        i += 1;
+                        continue;
+                    }
+                }
+            }
+            let b = input[i];
             let image = self.graphics.push(b);
             if self.held.is_empty() {
                 if b == ESC {
                     pass(screen, &mut out, &input[run..i]);
                     self.held.push(b);
                 }
+                i += 1;
                 continue;
             }
             self.held.push(b);
@@ -198,6 +214,7 @@ impl Relay {
                 }
                 run = i + 1;
             }
+            i += 1;
         }
         if self.held.is_empty() {
             pass(screen, &mut out, &input[run..]);
@@ -566,5 +583,30 @@ mod tests {
         let long = format!("\x1b]52;c;{}?\x07after", "A".repeat(2000));
         let out = feed_bytewise(&mut relay, &mut screen, long.as_bytes());
         assert_eq!(out, long.as_bytes());
+    }
+
+    #[test]
+    fn fast_path_matches_bytewise_across_plain_queries_images_and_paste() {
+        let plain = "plain text burst ".repeat(64);
+        let stream = format!(
+            "{plain}\x1b[6nmid\x1b]10;?\x07\x1b[200~\x1b_Gi=7,a=q;AAAA\x1b\\\x1b[201~after\
+             \x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c{plain}"
+        );
+        let mut s_chunk = Screen::new(80, 24, 1 << 20);
+        let mut r_chunk = Relay::default();
+        let out_chunk = r_chunk.feed(&mut s_chunk, stream.as_bytes());
+        let (rep_chunk, wait_chunk) = r_chunk.take_replies(&mut s_chunk, true, false);
+
+        let mut s_byte = Screen::new(80, 24, 1 << 20);
+        let mut r_byte = Relay::default();
+        let out_byte = feed_bytewise(&mut r_byte, &mut s_byte, stream.as_bytes());
+        let (rep_byte, wait_byte) = r_byte.take_replies(&mut s_byte, true, false);
+
+        assert_eq!(out_chunk, out_byte);
+        assert_eq!(rep_chunk, rep_byte);
+        assert_eq!(wait_chunk.is_some(), wait_byte.is_some());
+        assert_eq!(s_chunk.plain_text(), s_byte.plain_text());
+        assert_eq!(r_chunk.queries.len(), r_byte.queries.len());
+        assert_eq!(r_chunk.queries.len(), 1, "image inside bracketed paste must not queue a query");
     }
 }

@@ -85,7 +85,8 @@ pub fn serve() -> io::Result<()> {
     let core = Core::start(paths, info)?;
     let bound = AsyncListener::bind(&socket)?;
 
-    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
+    tokio::runtime::Builder::new_multi_thread().worker_threads(workers).enable_all().build()?.block_on(async {
         let mut listener = AsyncListener::serve(bound)?;
         platform::start_logout_linger();
         crate::restart::discard(&core.paths);
@@ -93,7 +94,20 @@ pub fn serve() -> io::Result<()> {
         tokio::spawn(async move {
             kept.clone().recover_kept(true).await;
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                let notified = kept.changed.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                match kept.next_kept_delay() {
+                    None => {
+                        notified.await;
+                    }
+                    Some(delay) => {
+                        tokio::select! {
+                            _ = notified => {}
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                    }
+                }
                 kept.clone().recover_kept(false).await;
             }
         });
@@ -137,7 +151,7 @@ pub fn serve() -> io::Result<()> {
 
 /// Finish queued registry work before the runtime cancels its tasks (which still own Core).
 pub(crate) async fn finish(core: &Core) -> io::Result<()> {
-    if core.restart.load(std::sync::atomic::Ordering::SeqCst) {
+    if core.restart.load(std::sync::atomic::Ordering::Acquire) {
         core.handover().await?;
     }
     if let Err(e) = core.flush_saved().await {
@@ -361,7 +375,7 @@ pub(crate) async fn framed_connection(
     core.detach(&conn, None);
     crate::remote::conn_gone(&core, &conn);
     crate::remote::peer_left(&core, &conn);
-    conn.gone.store(true, std::sync::atomic::Ordering::SeqCst);
+    conn.gone.store(true, std::sync::atomic::Ordering::Release);
     let key = crate::remote::conn_key(&conn);
     crate::api::forget_puts(&mut core.lock(), |t| t.conn == key);
     writer.abort();
@@ -416,7 +430,7 @@ async fn plain_events(core: &Arc<Core>, mut sub: api::PlainSub, mut read: Reader
             }
         };
         let mut lines = vec![line];
-        if sub.behind.swap(false, Ordering::SeqCst) {
+        if sub.behind.swap(false, Ordering::AcqRel) {
             while sub.rx.try_recv().is_ok() {}
             lines = vec![core.missed_line(&sub.filter)];
         }

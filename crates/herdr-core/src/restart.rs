@@ -30,7 +30,7 @@ pub(crate) fn prepare(core: &Core, environment: Option<BTreeMap<String, String>>
     let fresh = environment.is_some();
     let vars = environment.map(replacement_environment).transpose()?.unwrap_or_else(current_environment);
     let state = core.lock();
-    if state.stopping || core.restart.swap(true, Ordering::SeqCst) {
+    if state.stopping || core.restart.swap(true, Ordering::AcqRel) {
         return Err(io::Error::other("the core is stopping or restarting"));
     }
     drop(state);
@@ -163,7 +163,7 @@ fn valid_key(key: &OsStr) -> bool {
 }
 
 pub(crate) fn on_sigterm(core: &Core) {
-    if !core.restart.swap(true, Ordering::SeqCst) {
+    if !core.restart.swap(true, Ordering::AcqRel) {
         discard(&core.paths);
     }
 }

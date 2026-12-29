@@ -101,7 +101,7 @@ mod tests {
         assert_eq!(parse(&format!("{args},YQ")).unwrap().action, None);
     }
 }
-use sha2::{Digest, Sha256};
+use aws_lc_rs::digest::{Context, SHA256};
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -191,11 +191,16 @@ pub(super) struct Report {
 }
 
 fn mac(body: &[u8], token: &str) -> String {
-    let mut hash = Sha256::new();
+    let mut hash = Context::new(&SHA256);
     hash.update(body);
     hash.update(b":");
-    hash.update(token);
-    format!("{:x}", hash.finalize())
+    hash.update(token.as_bytes());
+    let mut out = String::with_capacity(64);
+    for b in hash.finish().as_ref() {
+        use std::fmt::Write;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 fn number<T: std::str::FromStr>(s: &[u8]) -> Option<T> {

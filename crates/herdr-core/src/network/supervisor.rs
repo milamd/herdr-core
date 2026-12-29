@@ -101,6 +101,7 @@ pub(crate) fn reload(core: &Arc<Core>) -> io::Result<()> {
             return Ok(());
         }
     };
+    super::seed_machines(core, &local);
     let (tx, mut changes) = tokio::sync::watch::channel(());
     enrollment.sender = Some(tx);
     drop(enrollment);

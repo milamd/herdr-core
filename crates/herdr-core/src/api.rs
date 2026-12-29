@@ -303,7 +303,7 @@ async fn server_status(core: Ctx<'_>, _: Empty) -> Result<StatusResult, RpcError
 }
 
 async fn server_stop(core: Ctx<'_>, _: Empty) -> Result<StopResult, RpcError> {
-    if core.restart.load(std::sync::atomic::Ordering::SeqCst) {
+    if core.restart.load(std::sync::atomic::Ordering::Acquire) {
         return Err(RpcError::new("unavailable", "the core is restarting", "run it again once it has restarted"));
     }
     crate::restart::discard(&core.paths);
@@ -422,6 +422,8 @@ async fn terminal_rm(core: Ctx<'_>, p: TerminalParams) -> Result<RemoveResult, R
 async fn terminal_keep(core: Ctx<'_>, p: KeepParams) -> Result<Public, RpcError> {
     let id = resolve(core, &p.terminal)?;
     {
+        let vt_arc = core.vt(id);
+        let mut vt = vt_arc.as_ref().map(|v| v.lock());
         let mut st = core.lock();
         let t = st.reg.terminals.get_mut(&id).expect("resolved");
         if !t.is_live() {
@@ -431,7 +433,7 @@ async fn terminal_keep(core: Ctx<'_>, p: KeepParams) -> Result<Public, RpcError>
         let lost = (!p.keep && t.holder.is_none()).then(|| t.reason.clone().unwrap_or_else(|| "holder_lost".into()));
         core.emit(&mut st, "keep", id, json!({"keep": p.keep}));
         if let Some(reason) = lost {
-            core.record_finish(&mut st, id, proto::Exit { code: None, signal: None }, &reason);
+            core.record_finish(&mut st, vt.as_deref_mut(), id, proto::Exit { code: None, signal: None }, &reason);
             core.changed.notify_waiters();
         }
         core.save(&st);
@@ -460,7 +462,7 @@ async fn terminal_read(core: Ctx<'_>, p: ReadParams) -> Result<ReadResult, RpcEr
     let id = resolve(core, &p.terminal)?;
     core.saw(p.caller.as_deref(), id);
     // A full-screen app keeps its history to itself: scroll it to read it.
-    let full_screen = core.lock().screens.get(&id).is_some_and(|s| s.alt_screen());
+    let full_screen = core.vt(id).is_some_and(|v| v.lock().screen.alt_screen());
     if full_screen && p.lines > 0 {
         let lines = p.lines.min(FINISHED_LINES);
         let result = match core.stitch(id, lines).await {
@@ -468,8 +470,8 @@ async fn terminal_read(core: Ctx<'_>, p: ReadParams) -> Result<ReadResult, RpcEr
                 ReadResult { text, complete, how: "stitched".into(), why: why.map(Into::into) }
             }
             None => {
+                let text = core.vt(id).map(|v| crate::stitch::text(&v.lock().screen.screen_rows())).unwrap_or_default();
                 let st = core.lock();
-                let text = st.screens.get(&id).map(|s| crate::stitch::text(&s.screen_rows())).unwrap_or_default();
                 let why = st
                     .reg
                     .terminals
@@ -484,12 +486,12 @@ async fn terminal_read(core: Ctx<'_>, p: ReadParams) -> Result<ReadResult, RpcEr
         return Ok(result);
     }
     let result = {
+        let text = core.screen_text(id);
         let st = core.lock();
         let t = st.reg.terminals.get(&id).expect("resolved");
         let lines = if t.is_live() { p.lines } else { p.lines.min(FINISHED_LINES) };
         let rows = t.rows as usize;
         let exact = t.screen == "exact";
-        let text = core.screen_text(&st, id);
         let mut complete = exact && text.is_some();
         let text = text.unwrap_or_default();
         let all: Vec<&str> = text.trim_end_matches('\n').lines().collect();

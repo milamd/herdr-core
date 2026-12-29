@@ -39,6 +39,7 @@ impl RegistryWriter {
         let (done, completed) = watch::channel(Completion::default());
         let work = queue.clone();
         let worker = std::thread::Builder::new().name("registry-writer".into()).spawn(move || {
+            crate::platform::set_background_qos();
             let (mutex, changed) = &*work;
             let mut pending = mutex.lock().unwrap();
             let mut retry = FIRST_RETRY;

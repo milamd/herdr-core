@@ -1,7 +1,7 @@
+use aws_lc_rs::digest::{Context, SHA256};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use iroh::{EndpointId, SecretKey, Signature};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io;
@@ -180,10 +180,10 @@ pub struct ChainEntry {
 }
 
 pub fn genesis_network_id(payload: &str) -> [u8; 32] {
-    let mut hasher = Sha256::new();
+    let mut hasher = Context::new(&SHA256);
     hasher.update(GENESIS_DOMAIN);
     hasher.update(payload.as_bytes());
-    hasher.finalize().into()
+    hasher.finish().as_ref().try_into().expect("sha256 is 32 bytes")
 }
 
 pub fn join_pop_message(network_id: [u8; 32], key: EndpointId) -> Vec<u8> {
@@ -211,10 +211,10 @@ fn signing_bytes(network_id: [u8; 32], rev: u64, prev_hash: [u8; 32], signer: En
 
 impl ChainEntry {
     pub fn entry_hash(&self) -> [u8; 32] {
-        let mut hasher = Sha256::new();
-        hasher.update(signing_bytes(self.network_id, self.rev, self.prev_hash, self.signer, &self.payload));
-        hasher.update(self.signature.to_bytes());
-        hasher.finalize().into()
+        let mut hasher = Context::new(&SHA256);
+        hasher.update(&signing_bytes(self.network_id, self.rev, self.prev_hash, self.signer, &self.payload));
+        hasher.update(&self.signature.to_bytes());
+        hasher.finish().as_ref().try_into().expect("sha256 is 32 bytes")
     }
 
     pub fn sign_genesis(op: &Op, key: &SecretKey) -> io::Result<Self> {

@@ -45,6 +45,11 @@ pub(super) struct Parser {
 }
 
 impl Parser {
+    #[inline]
+    pub(super) fn is_ground(&self) -> bool {
+        self.state == 0
+    }
+
     fn partial_kitty_len(&self) -> usize {
         let opener = b"\x1b_G";
         match self.state {

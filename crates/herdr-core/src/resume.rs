@@ -245,7 +245,7 @@ impl Core {
             !st.stopping
                 && !st.killing.contains(&id)
                 && st.link(id).is_some()
-                && !self.restart.load(std::sync::atomic::Ordering::SeqCst)
+                && !self.restart.load(std::sync::atomic::Ordering::Acquire)
                 && !platform::host_shutdown_in_progress()
         };
         let (scope, owners) = {

@@ -902,6 +902,11 @@ impl Pty {
         Ok(PtyIo { master: self.master.try_clone()?, stop: self.stop.try_clone()? })
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn raw_master_clone(&self) -> io::Result<File> {
+        self.master.try_clone()
+    }
+
     pub fn writer(&self) -> io::Result<PtyIo> {
         self.reader()
     }
